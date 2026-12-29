@@ -127,26 +127,57 @@ export async function touchPresence(): Promise<void> {
 
 let lastAuditPurge = 0;
 
-/** Monthly retention: activity-log entries older than 30 days are deleted.
- *  Runs opportunistically, throttled to once per hour per server process. */
+/**
+ * Audit entries are append-only and kept indefinitely by default.
+ * Set AUDIT_RETENTION_DAYS to a positive integer only if an explicit
+ * retention policy has been agreed; otherwise nothing is ever auto-deleted.
+ */
 export async function purgeOldAuditLogs(): Promise<void> {
+  const retentionDays = Number(process.env.AUDIT_RETENTION_DAYS ?? 0);
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) return;
   const now = Date.now();
   if (now - lastAuditPurge < 60 * 60 * 1000) return;
   lastAuditPurge = now;
   try {
-    await db.execute(sql`delete from audit_logs where created_at < now() - interval '30 days'`);
+    await db.execute(
+      sql`delete from audit_logs where created_at < now() - (${Math.floor(retentionDays)} * interval '1 day')`,
+    );
   } catch {
     /* retried next cycle */
   }
 }
 
-export async function logAudit(actor: SessionAdmin | null, action: string, detail = ""): Promise<void> {
-  await db.insert(auditLogs).values({
-    actorId: actor?.id ?? null,
-    actorName: actor?.name ?? "system",
-    action,
-    detail,
-  });
+export type AuditOptions = {
+  result?: "success" | "denied" | "failed";
+  resourceType?: string;
+  resourceId?: string | number | null;
+  metadata?: Record<string, unknown>;
+};
+
+export async function logAudit(
+  actor: SessionAdmin | null,
+  action: string,
+  detail = "",
+  options: AuditOptions = {},
+): Promise<void> {
+  try {
+    await db.insert(auditLogs).values({
+      actorId: actor?.id ?? null,
+      actorName: actor?.name ?? "system",
+      actorEmail: actor?.email ?? "",
+      actorRole: actor?.role ?? "",
+      action,
+      detail: detail.slice(0, 2000),
+      result: options.result ?? "success",
+      resourceType: options.resourceType ?? "",
+      resourceId: options.resourceId == null ? "" : String(options.resourceId).slice(0, 200),
+      metadata: options.metadata ?? null,
+    });
+  } catch (error) {
+    // Never fail an already-applied mutation because the audit insert failed;
+    // surface the failure in server logs for investigation.
+    console.error("[audit] failed to write audit entry:", action, error instanceof Error ? error.message : error);
+  }
   void purgeOldAuditLogs();
 }
 

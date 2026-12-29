@@ -5,7 +5,7 @@
  *
  * The single NAME column is automatically split into First / Second / Third
  * name while the original NAME text is preserved exactly as uploaded.
- * Missing values always display as "Nil".
+ * Missing values always display as "NIL" (per the CILRMNG proposal).
  */
 
 export const MEMBER_FIELDS = [
@@ -37,7 +37,7 @@ export type MemberRecord = Record<string, string>;
 export const FIELD_KEYS = MEMBER_FIELDS.map((field) => field.key) as FieldKey[];
 export const MAX_COLUMNS = 20;
 export const MAX_ROWS = 100000;
-export const NIL = "Nil";
+export const NIL = "NIL";
 
 /** Columns that appear in the institute's own spreadsheet, in file order. */
 export const FILE_FIELD_KEYS: FieldKey[] = [
@@ -288,7 +288,7 @@ export const DUPLICATE_STRATEGIES = [
 
 export type DuplicateStrategy = (typeof DUPLICATE_STRATEGIES)[number]["value"];
 
-export const MEMBER_STATUSES = ["Active", "Pending", "Expired", "Suspended", "Deceased"] as const;
+export const MEMBER_STATUSES = ["Active", "Pending", "Expired", "Suspended", "Inactive", "Deceased"] as const;
 export const MEMBER_CATEGORIES = ["MICRM", "SICRM", "SILRM", "FICRM", "ACILRM", "Corporate", "Honorary"] as const;
 
 export function statusTone(status: string): string {
@@ -301,6 +301,10 @@ export function statusTone(status: string): string {
       return "bg-rose-50 text-rose-700 ring-rose-200";
     case "suspended":
       return "bg-slate-100 text-slate-600 ring-slate-200";
+    case "inactive":
+      return "bg-stone-100 text-stone-500 ring-stone-200";
+    case "deceased":
+      return "bg-stone-200 text-stone-700 ring-stone-300";
     default:
       return "bg-orange-50 text-orange-700 ring-orange-200";
   }

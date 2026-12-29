@@ -1,10 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import GuestLinksPanel from "./GuestLinksPanel";
 import ProfilePanel from "./ProfilePanel";
 import SignUpForm, { type SignUpValues } from "@/components/SignUpForm";
 import { cacheGet, cacheSet } from "@/lib/offline-client";
+import {
+  ROLE_DESCRIPTIONS,
+  assignableRoles,
+  canManageRole,
+  roleLabel,
+  type Permission,
+  type Role,
+} from "@/lib/permissions";
 
 type Settings = {
   orgName: string;
@@ -51,11 +60,13 @@ export default function SettingsClient({
   initialSettings,
   initialAudit,
   role,
+  permissions,
   admin,
 }: {
   initialSettings: Settings;
   initialAudit: AuditRow[];
   role: string;
+  permissions: Permission[];
   admin: { name: string; email: string };
 }) {
   const [tab, setTab] = useState<TabKey>("profile");
@@ -73,9 +84,31 @@ export default function SettingsClient({
   const [resetPassword, setResetPassword] = useState("");
   const [emailTarget, setEmailTarget] = useState<AdminRow | null>(null);
   const [newEmail, setNewEmail] = useState("");
-  const isRoot = role === "root";
+
+  const canUpdateSettings = permissions.includes("settings.update");
+  const canViewAdmins = permissions.includes("admins.view");
+  const canManageAdmins = permissions.includes("admins.manage");
+  const canGrantRoot = permissions.includes("admins.grantRoot");
+  const canViewGuestLinks = permissions.includes("guestLinks.view");
+  const canViewAudit = permissions.includes("audit.view");
+  const canViewRecords = permissions.includes("records.view");
+  const roleOptions = useMemo(() => assignableRoles(role), [role]);
+
+  const visibleTabs = useMemo(
+    () =>
+      TABS.filter((item) => {
+        if (item.key === "admins") return canViewAdmins;
+        if (item.key === "guestLinks") return canViewGuestLinks;
+        if (item.key === "activity") return canViewAudit;
+        if (item.key === "offline") return canViewRecords || permissions.includes("settings.view");
+        if (item.key === "organisation" || item.key === "guest") return permissions.includes("settings.view");
+        return true;
+      }),
+    [canViewAdmins, canViewGuestLinks, canViewAudit, canViewRecords, permissions],
+  );
 
   const loadAdmins = useCallback(async () => {
+    if (!canViewAdmins) return;
     try {
       const response = await fetch("/api/admin/admins", { cache: "no-store" });
       if (!response.ok) return;
@@ -84,9 +117,10 @@ export default function SettingsClient({
     } catch {
       /* offline */
     }
-  }, []);
+  }, [canViewAdmins]);
 
   const loadAudit = useCallback(async () => {
+    if (!canViewAudit) return;
     try {
       const response = await fetch("/api/admin/settings", { cache: "no-store" });
       if (!response.ok) return;
@@ -96,18 +130,23 @@ export default function SettingsClient({
     } catch {
       /* offline */
     }
-  }, []);
+  }, [canViewAudit]);
 
   useEffect(() => {
     loadAdmins();
     cacheGet<{ records: unknown[]; savedAt: string }>("records:offline").then((pack) =>
       setOfflineSaved(pack ? { count: pack.records.length, savedAt: pack.savedAt } : null),
     );
+    if (!canViewAdmins) return;
     const timer = setInterval(loadAdmins, 30000);
     return () => clearInterval(timer);
-  }, [loadAdmins]);
+  }, [loadAdmins, canViewAdmins]);
 
   async function downloadOfflinePack() {
+    if (!canViewRecords) {
+      setToast({ tone: "error", text: "Your role cannot download the register for offline use." });
+      return;
+    }
     setSyncingOffline(true);
     setOfflineProgress(0);
     try {
@@ -143,6 +182,7 @@ export default function SettingsClient({
   }, [toast]);
 
   async function saveSettings() {
+    if (!canUpdateSettings) return;
     setSaving(true);
     try {
       const response = await fetch("/api/admin/settings", {
@@ -163,6 +203,7 @@ export default function SettingsClient({
   }
 
   async function addAdmin(values: SignUpValues) {
+    if (!canManageAdmins) return;
     setSaving(true);
     setAddError("");
     try {
@@ -173,7 +214,7 @@ export default function SettingsClient({
       });
       const data = (await response.json()) as { ok?: boolean; error?: string };
       if (!response.ok || !data.ok) throw new Error(data.error ?? "Unable to add admin");
-      setToast({ tone: "ok", text: `${values.name} can now sign in as ${values.role === "root" ? "root admin" : "administrator"}.` });
+      setToast({ tone: "ok", text: `${values.name} can now sign in as ${roleLabel(values.role)}.` });
       setShowAdd(false);
       loadAdmins();
       loadAudit();
@@ -185,6 +226,7 @@ export default function SettingsClient({
   }
 
   async function adminAction(target: AdminRow, action: string, payload?: Record<string, unknown>) {
+    if (!canManageAdmins) return;
     setSaving(true);
     try {
       const response = await fetch(`/api/admin/admins/${target.id}`, {
@@ -206,7 +248,14 @@ export default function SettingsClient({
     }
   }
 
+  async function changeRole(target: AdminRow, nextRole: Role) {
+    if (nextRole === target.role) return;
+    if (nextRole === "root" && !window.confirm(`Grant root access to ${target.name} (${target.email})? Root has full control of the registry and cannot be demoted by anyone.`)) return;
+    await adminAction(target, "set-role", { role: nextRole });
+  }
+
   async function removeAdmin(target: AdminRow) {
+    if (!canManageAdmins) return;
     if (!window.confirm(`Remove ${target.name} (${target.email})? Their sessions end immediately.`)) return;
     setSaving(true);
     try {
@@ -223,13 +272,16 @@ export default function SettingsClient({
     }
   }
 
+  const activeTab = visibleTabs.some((item) => item.key === tab) ? tab : "profile";
+
   return (
     <div className="mx-auto max-w-[1200px] space-y-4">
       <div>
         <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600">Configuration</p>
         <h2 className="mt-1 text-2xl font-black tracking-tight text-stone-900">Settings</h2>
         <p className="mt-1 text-sm text-stone-500">
-          Signed in as <span className="font-semibold text-stone-700">{admin.name}</span> · {isRoot ? "root admin — full control" : "administrator — read-only configuration"}
+          Signed in as <span className="font-semibold text-stone-700">{admin.name}</span> · {roleLabel(role)}
+          {canUpdateSettings ? " — full control" : " — read-only configuration"}
         </p>
       </div>
 
@@ -238,38 +290,38 @@ export default function SettingsClient({
       ) : null}
 
       <div className="-mx-3 flex gap-1 overflow-x-auto scroll-thin px-3 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:rounded-xl sm:border sm:border-[#f1e7df] sm:bg-white sm:px-1 sm:pb-1 sm:pt-1">
-        {TABS.map((item) => (
+        {visibleTabs.map((item) => (
           <button
             key={item.key}
             type="button"
             onClick={() => setTab(item.key)}
-            className={`shrink-0 whitespace-nowrap rounded-lg border border-[#f1e7df] px-3 py-2 text-xs font-semibold transition sm:flex-1 sm:border-0 sm:text-sm ${tab === item.key ? "bg-brand-600 text-white" : "bg-white text-stone-600 hover:bg-brand-50"}`}
+            className={`shrink-0 whitespace-nowrap rounded-lg border border-[#f1e7df] px-3 py-2 text-xs font-semibold transition sm:flex-1 sm:border-0 sm:text-sm ${activeTab === item.key ? "bg-brand-600 text-white" : "bg-white text-stone-600 hover:bg-brand-50"}`}
           >
             {item.label}
           </button>
         ))}
       </div>
 
-      {tab === "profile" ? <ProfilePanel /> : null}
+      {activeTab === "profile" ? <ProfilePanel /> : null}
 
-      {tab === "organisation" ? (
+      {activeTab === "organisation" && permissions.includes("settings.view") ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.35fr_0.65fr]">
           <div className="card card-pad">
             <h3 className="text-base font-bold text-stone-900">Institute identity</h3>
             <p className="text-xs text-stone-500">Shown on the public site, guest records and printed member extracts.</p>
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div><label className="label">Institute name</label><input className="input" value={form.orgName} disabled={!isRoot} onChange={(event) => setForm({ ...form, orgName: event.target.value })} /></div>
-              <div><label className="label">Short name</label><input className="input" value={form.shortName} disabled={!isRoot} onChange={(event) => setForm({ ...form, shortName: event.target.value })} /></div>
-              <div className="sm:col-span-2"><label className="label">Tagline</label><input className="input" value={form.tagline} disabled={!isRoot} onChange={(event) => setForm({ ...form, tagline: event.target.value })} /></div>
-              <div><label className="label">Registry support email</label><input className="input" value={form.supportEmail} disabled={!isRoot} onChange={(event) => setForm({ ...form, supportEmail: event.target.value })} /></div>
-              <div><label className="label">Feedback email (guest form)</label><input className="input" type="email" value={form.feedbackEmail ?? ""} disabled={!isRoot} onChange={(event) => setForm({ ...form, feedbackEmail: event.target.value })} placeholder="feedback@cilrmng.org" /></div>
-              <div><label className="label">Feedback WhatsApp number</label><input className="input" value={form.feedbackWhatsapp ?? ""} disabled={!isRoot} onChange={(event) => setForm({ ...form, feedbackWhatsapp: event.target.value })} placeholder="2348031234567" /></div>
-              <div><label className="label">Logo path</label><input className="input" value={form.logoUrl} disabled={!isRoot} onChange={(event) => setForm({ ...form, logoUrl: event.target.value })} /></div>
+              <div><label className="label">Institute name</label><input className="input" value={form.orgName} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, orgName: event.target.value })} /></div>
+              <div><label className="label">Short name</label><input className="input" value={form.shortName} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, shortName: event.target.value })} /></div>
+              <div className="sm:col-span-2"><label className="label">Tagline</label><input className="input" value={form.tagline} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, tagline: event.target.value })} /></div>
+              <div><label className="label">Registry support email</label><input className="input" value={form.supportEmail} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, supportEmail: event.target.value })} /></div>
+              <div><label className="label">Feedback email (guest form)</label><input className="input" type="email" value={form.feedbackEmail ?? ""} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, feedbackEmail: event.target.value })} placeholder="feedback@cilrmng.org" /></div>
+              <div><label className="label">Feedback WhatsApp number</label><input className="input" value={form.feedbackWhatsapp ?? ""} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, feedbackWhatsapp: event.target.value })} placeholder="2348031234567" /></div>
+              <div><label className="label">Logo path</label><input className="input" value={form.logoUrl} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, logoUrl: event.target.value })} /></div>
               <div>
                 <label className="label">Brand colour</label>
                 <div className="flex items-center gap-2">
-                  <input type="color" className="h-10 w-14 cursor-pointer rounded-lg border border-[#e6d9ce] bg-white p-1" value={form.primaryColor} disabled={!isRoot} onChange={(event) => setForm({ ...form, primaryColor: event.target.value })} />
-                  <input className="input" value={form.primaryColor} disabled={!isRoot} onChange={(event) => setForm({ ...form, primaryColor: event.target.value })} />
+                  <input type="color" className="h-10 w-14 cursor-pointer rounded-lg border border-[#e6d9ce] bg-white p-1" value={form.primaryColor} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, primaryColor: event.target.value })} />
+                  <input className="input" value={form.primaryColor} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, primaryColor: event.target.value })} />
                 </div>
               </div>
               <div className="flex items-end">
@@ -277,7 +329,7 @@ export default function SettingsClient({
                   <span className="text-xs font-semibold text-stone-600">Automatic vault snapshots</span>
                   <button
                     type="button"
-                    disabled={!isRoot}
+                    disabled={!canUpdateSettings}
                     onClick={() => setForm({ ...form, autoBackup: !form.autoBackup })}
                     className={`relative h-6 w-11 rounded-full transition ${form.autoBackup ? "bg-brand-600" : "bg-stone-300"}`}
                     aria-pressed={form.autoBackup}
@@ -288,7 +340,7 @@ export default function SettingsClient({
               </div>
               <div>
                 <label className="label">Snapshot frequency</label>
-                <select className="input" value={form.backupFrequency} disabled={!isRoot} onChange={(event) => setForm({ ...form, backupFrequency: event.target.value })}>
+                <select className="input" value={form.backupFrequency} disabled={!canUpdateSettings} onChange={(event) => setForm({ ...form, backupFrequency: event.target.value })}>
                   <option value="hourly">Hourly</option>
                   <option value="daily">Daily</option>
                   <option value="weekly">Weekly</option>
@@ -304,9 +356,9 @@ export default function SettingsClient({
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
               <p className="text-[11px] text-stone-500">Last automatic snapshot: {form.lastAutoBackupAt ? new Date(form.lastAutoBackupAt).toLocaleString("en-GB") : "not yet"}</p>
-              <button type="button" className="btn-primary" onClick={saveSettings} disabled={!isRoot || saving}>{saving ? "Saving…" : "Save settings"}</button>
+              <button type="button" className="btn-primary" onClick={saveSettings} disabled={!canUpdateSettings || saving}>{saving ? "Saving…" : "Save settings"}</button>
             </div>
-            {!isRoot ? <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">Only the root admin can change registry settings.</p> : null}
+            {!canUpdateSettings ? <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">Your role can view registry settings but only the root admin can change them.</p> : null}
           </div>
 
           <div className="space-y-4">
@@ -329,7 +381,7 @@ export default function SettingsClient({
                 <li>• Excel, CSV and paste imports</li>
                 <li>• Read-only guest lookup + print</li>
                 <li>• Offline capture with queued sync</li>
-                <li>• Root-controlled admin team</li>
+                <li>• Role-controlled admin team</li>
                 <li>• Checksummed vault snapshots</li>
               </ul>
             </div>
@@ -337,7 +389,7 @@ export default function SettingsClient({
         </div>
       ) : null}
 
-      {tab === "admins" ? (
+      {activeTab === "admins" && canViewAdmins ? (
         <div className="space-y-4">
           <div className="card overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f1e7df] bg-[#fffdfb] px-4 py-3">
@@ -345,17 +397,20 @@ export default function SettingsClient({
                 <h3 className="text-sm font-bold text-stone-900">Administrators</h3>
                 <p className="text-[11px] text-stone-500">{admins.filter((row) => row.online).length} online right now · {admins.length} total accounts</p>
               </div>
-              <button type="button" className="btn-primary text-xs" onClick={() => { setShowAdd((value) => !value); setAddError(""); }}>
-                {showAdd ? "Close" : "+ Add administrator"}
-              </button>
+              {canManageAdmins && roleOptions.length ? (
+                <button type="button" className="btn-primary text-xs" onClick={() => { setShowAdd((value) => !value); setAddError(""); }}>
+                  {showAdd ? "Close" : "+ Add administrator"}
+                </button>
+              ) : null}
             </div>
 
-            {showAdd ? (
+            {showAdd && canManageAdmins ? (
               <div className="border-b border-[#f1e7df] bg-brand-50/40 p-4">
                 <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-brand-700">Register a new administrator</p>
                 <SignUpForm
                   mode="admin"
-                  canGrantRoot={isRoot}
+                  roles={roleOptions}
+                  canGrantRoot={canGrantRoot}
                   busy={saving}
                   error={addError}
                   onCancel={() => { setShowAdd(false); setAddError(""); }}
@@ -365,62 +420,89 @@ export default function SettingsClient({
             ) : null}
 
             <div className="overflow-x-auto scroll-thin">
-              <table className="w-full min-w-[780px]">
+              <table className="w-full min-w-[820px]">
                 <thead><tr><th className="th">Administrator</th><th className="th">Role</th><th className="th">Presence</th><th className="th">Last sign-in</th><th className="th text-right">Manage</th></tr></thead>
                 <tbody>
-                  {admins.map((row) => (
-                    <tr key={row.id} className="border-t border-stone-100">
-                      <td className="td">
-                        <span className="block font-semibold text-stone-800">{row.name} {row.isSelf ? <span className="text-[10px] font-medium text-brand-600">(you)</span> : null}</span>
-                        <span className="block text-[11px] text-stone-500">{row.email}</span>
-                        {row.position ? <span className="block text-[11px] text-brand-600">{row.position}{row.phone ? ` · ${row.phone}` : ""}</span> : null}
-                      </td>
-                      <td className="td">
-                        <span className={`badge ${row.role === "root" ? "bg-brand-50 text-brand-700 ring-brand-200" : "bg-stone-100 text-stone-600 ring-stone-200"}`}>{row.role === "root" ? "Root admin" : "Administrator"}</span>
-                        {row.status !== "active" ? <span className="ml-1 badge bg-rose-50 text-rose-700 ring-rose-200">suspended</span> : null}
-                      </td>
-                      <td className="td text-xs">
-                        {row.online ? <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />online</span> : <span className="text-stone-400">offline</span>}
-                      </td>
-                      <td className="td text-xs text-stone-500">{row.lastLoginAt ? new Date(row.lastLoginAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "never"}</td>
-                      <td className="td text-right">
-                        {row.role === "root" && !isRoot ? (
-                          <span className="rounded-lg bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700">Root · protected</span>
-                        ) : row.role === "root" ? (
-                          <div className="inline-flex flex-wrap justify-end gap-1">
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setResetTarget(row); setResetPassword(""); }}>Password</button>
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setEmailTarget(row); setNewEmail(row.email); }}>Email</button>
-                            <span className="rounded-lg bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700">Permanent</span>
-                          </div>
-                        ) : (
-                          <div className="inline-flex flex-wrap justify-end gap-1">
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setResetTarget(row); setResetPassword(""); }}>Password</button>
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setEmailTarget(row); setNewEmail(row.email); }}>Email</button>
-                            {isRoot ? (
-                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100" onClick={() => adminAction(row, "make-root")} disabled={row.isSelf}>Make root</button>
-                            ) : null}
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-amber-700 hover:bg-amber-50" onClick={() => adminAction(row, row.status === "active" ? "suspend" : "activate")} disabled={row.isSelf}>{row.status === "active" ? "Suspend" : "Activate"}</button>
-                            <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50" onClick={() => removeAdmin(row)} disabled={row.isSelf}>Remove</button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {admins.map((row) => {
+                    const manageable = canManageAdmins && canManageRole(role, row.role);
+                    const isRootRow = row.role === "root";
+                    const rowRoleOptions = roleOptions.filter((option) => option !== "root" || canGrantRoot);
+                    const canChangeRole = manageable && !isRootRow && rowRoleOptions.length > 1;
+                    return (
+                      <tr key={row.id} className="border-t border-stone-100">
+                        <td className="td">
+                          <span className="block font-semibold text-stone-800">{row.name} {row.isSelf ? <span className="text-[10px] font-medium text-brand-600">(you)</span> : null}</span>
+                          <span className="block text-[11px] text-stone-500">{row.email}</span>
+                          {row.position ? <span className="block text-[11px] text-brand-600">{row.position}{row.phone ? ` · ${row.phone}` : ""}</span> : null}
+                        </td>
+                        <td className="td">
+                          <span className={`badge ${isRootRow ? "bg-brand-50 text-brand-700 ring-brand-200" : row.role === "admin" ? "bg-stone-100 text-stone-700 ring-stone-200" : "bg-stone-50 text-stone-600 ring-stone-200"}`}>{roleLabel(row.role)}</span>
+                          {row.status !== "active" ? <span className="ml-1 badge bg-rose-50 text-rose-700 ring-rose-200">suspended</span> : null}
+                        </td>
+                        <td className="td text-xs">
+                          {row.online ? <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />online</span> : <span className="text-stone-400">offline</span>}
+                        </td>
+                        <td className="td text-xs text-stone-500">{row.lastLoginAt ? new Date(row.lastLoginAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "never"}</td>
+                        <td className="td text-right">
+                          {!manageable ? (
+                            <span className="rounded-lg bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700">{isRootRow ? "Root · protected" : "Protected"}</span>
+                          ) : isRootRow ? (
+                            <div className="inline-flex flex-wrap justify-end gap-1">
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setResetTarget(row); setResetPassword(""); }}>Password</button>
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setEmailTarget(row); setNewEmail(row.email); }}>Email</button>
+                              <span className="rounded-lg bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700">Permanent</span>
+                            </div>
+                          ) : (
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                              {canChangeRole ? (
+                                <select
+                                  className="rounded-lg border border-[#e6d9ce] bg-white px-1.5 py-1 text-[11px] font-semibold text-stone-600"
+                                  value={row.role}
+                                  disabled={saving || row.isSelf}
+                                  onChange={(event) => void changeRole(row, event.target.value as Role)}
+                                  aria-label={`Role for ${row.name}`}
+                                >
+                                  {rowRoleOptions.map((option) => (
+                                    <option key={option} value={option}>{roleLabel(option)}</option>
+                                  ))}
+                                </select>
+                              ) : null}
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setResetTarget(row); setResetPassword(""); }}>Password</button>
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => { setEmailTarget(row); setNewEmail(row.email); }}>Email</button>
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-amber-700 hover:bg-amber-50" onClick={() => adminAction(row, row.status === "active" ? "suspend" : "activate")} disabled={row.isSelf}>{row.status === "active" ? "Suspend" : "Activate"}</button>
+                              <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50" onClick={() => removeAdmin(row)} disabled={row.isSelf}>Remove</button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
           <div className="rounded-xl border border-dashed border-brand-200 bg-brand-50/50 px-4 py-3 text-[11px] leading-relaxed text-brand-900">
-            <strong>Who can do what:</strong> every approved administrator can register, suspend or remove another administrator, and can edit or delete member records.
-            The <strong>root admin is permanent</strong> — it can never be removed, suspended or demoted by anyone, and only root can grant root access or change a
-            registration / membership number. One email per account. Passwords use scrypt hashing with per-account salts; suspending an admin ends their sessions immediately.
+            <strong>Who can do what:</strong> the <strong>root admin</strong> is permanent — it cannot be removed, suspended or demoted by anyone. Root controls
+            settings, backups (create, restore, delete), role changes including granting root, and the entire register. An <strong>administrator</strong> manages
+            records, imports, backups (view/download/create), guest links and editor/viewer accounts, but cannot change registry settings, restore or delete
+            backups, deactivate records or change registration numbers. An <strong>editor</strong> can add, edit and import records. A <strong>viewer</strong> has
+            read-only access plus export. Every role is enforced on the server — not just hidden in this screen. One email per account; passwords use scrypt
+            hashing with per-account salts, and suspending an admin ends their sessions immediately.
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {roleOptions.map((option) => (
+              <div key={option} className="rounded-xl border border-[#f1e7df] bg-[#fffdfb] px-3 py-2 text-[11px] leading-relaxed text-stone-600">
+                <p className="font-semibold text-stone-800">{roleLabel(option)}</p>
+                <p className="mt-0.5">{ROLE_DESCRIPTIONS[option]}</p>
+              </div>
+            ))}
           </div>
         </div>
       ) : null}
 
-      {tab === "guestLinks" ? <GuestLinksPanel adminEmail={admin.email} /> : null}
+      {activeTab === "guestLinks" && canViewGuestLinks ? <GuestLinksPanel adminEmail={admin.email} /> : null}
 
-      {tab === "offline" ? (
+      {activeTab === "offline" ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="card card-pad">
             <h3 className="text-base font-bold text-stone-900">This device&apos;s offline copy</h3>
@@ -443,11 +525,12 @@ export default function SettingsClient({
               ) : null}
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <button type="button" className="btn-primary text-xs" onClick={downloadOfflinePack} disabled={syncingOffline}>
+              <button type="button" className="btn-primary text-xs" onClick={downloadOfflinePack} disabled={syncingOffline || !canViewRecords}>
                 {syncingOffline ? `Downloading… ${offlineProgress}%` : "Download register for offline"}
               </button>
-              <a href="/admin/records" className="btn-secondary text-xs">Browse records offline</a>
+              {canViewRecords ? <Link href="/admin/records" className="btn-secondary text-xs">Browse records offline</Link> : null}
             </div>
+            {!canViewRecords ? <p className="mt-2 text-[11px] text-amber-800">Your role cannot download the register for offline use.</p> : null}
             <p className="mt-3 text-[11px] leading-relaxed text-stone-500">
               For the full app offline, install it from your browser menu (“Add to Home screen” / “Install app”). The app shell, guest portal and
               previously opened records then open without a connection on Android, iOS, Windows and macOS.
@@ -457,10 +540,11 @@ export default function SettingsClient({
             <h3 className="text-base font-bold text-stone-900">Offline behaviour</h3>
             <ul className="mt-3 space-y-2 text-xs leading-relaxed text-stone-600">
               <li><strong className="text-stone-800">Guest:</strong> can save the complete register for offline search; opened records stay readable and print in A4.</li>
-              <li><strong className="text-stone-800">Admin:</strong> edits, new members and deletions persist in the device queue and sync automatically.</li>
+              <li><strong className="text-stone-800">Admin:</strong> edits, new members and deactivations persist in the device queue and sync automatically.</li>
               <li><strong className="text-stone-800">Imports:</strong> parsed locally, queued when offline and replayed on reconnect.</li>
-              <li><strong className="text-stone-800">Conflicts:</strong> the register keeps the newest write; imports use your chosen duplicate strategy.</li>
+              <li><strong className="text-stone-800">Conflicts:</strong> queued edits are checked against the server version and resolved explicitly — nothing is overwritten silently.</li>
               <li><strong className="text-stone-800">Presence:</strong> online teammate count updates every 25 seconds while connected.</li>
+              <li><strong className="text-stone-800">Sign-out:</strong> clears this device&apos;s private offline copy and queue after a confirmation.</li>
             </ul>
             <div className="mt-4 rounded-xl bg-stone-900 p-3 text-[11px] leading-relaxed text-stone-300">
               “Without being hosted” caveat: a browser app still needs the register server online for first load and syncing. Once installed and
@@ -470,13 +554,12 @@ export default function SettingsClient({
         </div>
       ) : null}
 
-      {tab === "guest" ? (
+      {activeTab === "guest" && permissions.includes("settings.view") ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="card card-pad">
             <h3 className="text-base font-bold text-stone-900">Read-only guest portal</h3>
             <p className="mt-1 text-xs leading-relaxed text-stone-600">
               Guests search the whole register by registration number, first, second or third name, address, e-mail or phone. Results are masked until they verify with any name on record plus the phone tail, DOB, email or national ID.
-              one of: last four phone digits, the full phone number, e-mail address or registration number.
             </p>
             <div className="mt-4 space-y-2 text-xs">
               {[
@@ -495,13 +578,14 @@ export default function SettingsClient({
             <a href="/guest" target="_blank" className="btn-secondary mt-4 text-xs">Open guest portal ↗</a>
           </div>
           <div className="card card-pad">
-            <h3 className="text-base font-bold text-stone-900">Offline & sync policy</h3>
+            <h3 className="text-base font-bold text-stone-900">Offline &amp; sync policy</h3>
             <ul className="mt-3 space-y-2 text-xs leading-relaxed text-stone-600">
               <li><strong className="text-stone-800">App shell:</strong> cached by a service worker so the portal opens without a network.</li>
               <li><strong className="text-stone-800">Admin edits:</strong> stored in IndexedDB and replayed automatically when the connection returns.</li>
               <li><strong className="text-stone-800">File imports:</strong> parsed on-device; if the network drops, the batch is queued and resumes on sync.</li>
               <li><strong className="text-stone-800">Guest records:</strong> opened records are cached locally so members can present them offline.</li>
               <li><strong className="text-stone-800">Presence:</strong> heartbeat every 25s; the team list shows who is online in the last 90s.</li>
+              <li><strong className="text-stone-800">Sign-out:</strong> clears the offline copy and queued changes stored on this device.</li>
             </ul>
             <div className="mt-4 rounded-xl bg-stone-900 p-3 text-[11px] text-stone-300">
               Clearing browser data removes only the device cache — the register and vault remain on the server and can be re-synced.
@@ -510,14 +594,17 @@ export default function SettingsClient({
         </div>
       ) : null}
 
-      {tab === "activity" ? (
+      {activeTab === "activity" && canViewAudit ? (
         <div className="card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#f1e7df] bg-[#fffdfb] px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f1e7df] bg-[#fffdfb] px-4 py-3">
             <div>
-              <h3 className="text-sm font-bold text-stone-900">Audit trail</h3>
-              <p className="text-[11px] text-stone-400">Entries are kept for 30 days, then deleted automatically.</p>
+              <h3 className="text-sm font-bold text-stone-900">Recent activity</h3>
+              <p className="text-[11px] text-stone-400">Entries are kept indefinitely unless a retention period (AUDIT_RETENTION_DAYS) is configured.</p>
             </div>
-            <button type="button" className="text-[11px] font-semibold text-brand-700 hover:underline" onClick={loadAudit}>Refresh</button>
+            <div className="flex items-center gap-3">
+              <button type="button" className="text-[11px] font-semibold text-brand-700 hover:underline" onClick={loadAudit}>Refresh</button>
+              <Link href="/admin/audit" className="text-[11px] font-semibold text-brand-700 hover:underline">Open full audit log →</Link>
+            </div>
           </div>
           <ul className="divide-y divide-stone-100">
             {audit.map((row) => (

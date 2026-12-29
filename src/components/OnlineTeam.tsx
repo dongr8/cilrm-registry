@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { roleLabel } from "@/lib/permissions";
 
 type PresenceAdmin = { id: number; name: string; email: string; role: string; lastSeenAt?: string; isSelf?: boolean };
 
@@ -23,9 +24,12 @@ export default function OnlineTeam() {
   }, []);
 
   useEffect(() => {
-    load();
+    const kickoff = setTimeout(load, 0);
     const timer = setInterval(load, 30000);
-    return () => clearInterval(timer);
+    return () => {
+      clearTimeout(kickoff);
+      clearInterval(timer);
+    };
   }, [load]);
 
   return (
@@ -51,7 +55,7 @@ export default function OnlineTeam() {
               <p className="truncate text-sm font-semibold text-stone-800">
                 {person.name} {person.isSelf ? <span className="text-[10px] font-medium text-brand-600">(you)</span> : null}
               </p>
-              <p className="truncate text-[11px] text-stone-500">{person.role === "root" ? "Root admin" : "Administrator"}</p>
+              <p className="truncate text-[11px] text-stone-500">{roleLabel(person.role)}</p>
             </div>
             <span className="text-[10px] font-medium text-emerald-600">active</span>
           </li>

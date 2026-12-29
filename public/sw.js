@@ -1,5 +1,5 @@
 /* CILRMNG registry service worker — offline app shell + durable cache. */
-const VERSION = "cilrmng-v5";
+const VERSION = "cilrmng-v6";
 const SHELL = `${VERSION}-shell`;
 const ASSETS = `${VERSION}-assets`;
 
@@ -16,12 +16,13 @@ const PRECACHE = [
 ];
 
 self.addEventListener("install", (event) => {
+  // Wait for the page to show "update ready" and ask us to skipWaiting, so a
+  // new version never swaps code underneath an unsynced offline queue.
   event.waitUntil(
     caches
       .open(SHELL)
       .then((cache) => Promise.allSettled(PRECACHE.map((url) => cache.add(url))))
-      .catch(() => undefined)
-      .then(() => self.skipWaiting()),
+      .catch(() => undefined),
   );
 });
 
@@ -35,7 +36,21 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data === "skip-waiting") self.skipWaiting();
+  const data = event.data;
+  if (data === "skip-waiting" || data?.type === "SKIP_WAITING") {
+    self.skipWaiting();
+    return;
+  }
+  // Sign-out: drop every cached page and asset so private register data is
+  // not left behind in Cache Storage on a shared device.
+  if (data?.type === "CLEAR_CACHES") {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+        .catch(() => undefined),
+    );
+  }
 });
 
 self.addEventListener("fetch", (event) => {

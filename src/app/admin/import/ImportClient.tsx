@@ -6,6 +6,7 @@ import {
   MAX_COLUMNS,
   MAX_ROWS,
   MEMBER_FIELDS,
+  NIL,
   autoMapHeaders,
   buildRecord,
   fullNameOf,
@@ -14,7 +15,16 @@ import {
   type MemberRecord,
 } from "@/lib/member-schema";
 import { queueOperation, queueSize } from "@/lib/offline-client";
-import { runImport, type ImportSummary } from "@/lib/import-client";
+import {
+  ImportProgressError,
+  newOperationId,
+  runImport,
+  type ImportErrorDetail,
+  type ImportSummary,
+  type SourceFilePayload,
+} from "@/lib/import-client";
+import { MAX_SOURCE_BYTES } from "@/lib/import-limits";
+import type { Permission } from "@/lib/permissions";
 
 type ParsedData = {
   fileName: string;
@@ -23,11 +33,54 @@ type ParsedData = {
   headers: string[];
   rows: Record<string, unknown>[];
   truncatedColumns: number;
+  sourceFile?: SourceFilePayload;
 };
 
 type Progress = { batch: number; totalBatches: number; processed: number; inserted: number; skipped: number; duplicates: number; failed: number };
 
+type ImportHistoryRow = {
+  id: number;
+  fileName: string;
+  fileType: string;
+  source: string;
+  status: string;
+  rowsTotal: number;
+  rowsImported: number;
+  rowsUpdated: number;
+  rowsSkipped: number;
+  rowsFailed: number;
+  columnCount: number;
+  fileHash: string | null;
+  fileSize: number | null;
+  mimeType: string | null;
+  hasSource: boolean;
+  errorCount: number;
+  createdByName: string | null;
+  createdAt: string;
+  completedAt: string | null;
+};
+
+type ImportDetail = {
+  import: ImportHistoryRow & { errorDetails?: ImportErrorDetail[] | null };
+  source: { id: number; fileName: string; mimeType: string; sizeBytes: number; sha256: string; createdAt: string } | null;
+};
+
 const nf = new Intl.NumberFormat("en-US");
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function textToBytes(text: string): ArrayBuffer {
+  const encoded = new TextEncoder().encode(text);
+  return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+}
 
 function parseDelimited(text: string): string[][] {
   const firstLine = text.split(/\r?\n/)[0] ?? "";
@@ -53,7 +106,17 @@ function parseDelimited(text: string): string[][] {
   return rows.filter((cells) => cells.some((cell) => cell.trim() !== ""));
 }
 
-export default function ImportClient({ adminName }: { adminName: string }) {
+function errorKindStyle(kind: string | undefined) {
+  if (kind === "duplicate") return "bg-amber-50 text-amber-700 ring-amber-200";
+  if (kind === "failed") return "bg-rose-50 text-rose-700 ring-rose-200";
+  return "bg-stone-100 text-stone-600 ring-stone-200";
+}
+
+export default function ImportClient({ adminName, permissions }: { adminName: string; permissions: Permission[] }) {
+  const canImport = permissions.includes("records.import");
+  const canViewHistory = permissions.includes("imports.view");
+  const canViewSource = permissions.includes("imports.viewSource");
+
   const [tab, setTab] = useState<"upload" | "paste">("upload");
   const [parsed, setParsed] = useState<ParsedData | null>(null);
   const [mapping, setMapping] = useState<Record<string, FieldKey | "">>({});
@@ -61,20 +124,40 @@ export default function ImportClient({ adminName }: { adminName: string }) {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const [queuedNote, setQueuedNote] = useState("");
   const [pasteText, setPasteText] = useState("");
   const [dragging, setDragging] = useState(false);
   const [queuedImports, setQueuedImports] = useState(0);
+  const [history, setHistory] = useState<ImportHistoryRow[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [expandedImport, setExpandedImport] = useState<number | null>(null);
+  const [importDetail, setImportDetail] = useState<Record<number, ImportDetail>>({});
   const inputRef = useRef<HTMLInputElement>(null);
 
   const refreshQueue = useCallback(() => {
     queueSize().then(setQueuedImports).catch(() => undefined);
   }, []);
 
+  const loadHistory = useCallback(async () => {
+    if (!canViewHistory) return;
+    setHistoryLoading(true);
+    try {
+      const response = await fetch("/api/admin/imports?limit=25", { cache: "no-store" });
+      const data = (await response.json()) as { ok?: boolean; imports?: ImportHistoryRow[] };
+      if (data.ok) setHistory(data.imports ?? []);
+    } catch {
+      /* offline */
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [canViewHistory]);
+
   useEffect(() => {
     refreshQueue();
+    loadHistory();
     window.addEventListener("meridian:queue-changed", refreshQueue);
     return () => window.removeEventListener("meridian:queue-changed", refreshQueue);
-  }, [refreshQueue]);
+  }, [refreshQueue, loadHistory]);
 
   const mappedKeys = useMemo(() => Object.values(mapping).filter(Boolean) as FieldKey[], [mapping]);
   const mappedCount = mappedKeys.length;
@@ -105,8 +188,9 @@ export default function ImportClient({ adminName }: { adminName: string }) {
     return duplicates;
   }, [parsed, mapping]);
 
-  function ingest(headers: string[], rows: Record<string, unknown>[], meta: { fileName: string; fileType: string; source: "upload" | "paste"; truncatedColumns: number }) {
+  function ingest(headers: string[], rows: Record<string, unknown>[], meta: { fileName: string; fileType: string; source: "upload" | "paste"; truncatedColumns: number; sourceFile?: SourceFilePayload }) {
     setSummary(null);
+    setQueuedNote("");
     setProgress(null);
     if (!headers.length || !rows.length) {
       setError("That file did not contain any data rows. Check the sheet and try again.");
@@ -149,11 +233,22 @@ export default function ImportClient({ adminName }: { adminName: string }) {
         });
         return raw;
       });
+      let sourceFile: SourceFilePayload | undefined;
+      if (file.size <= MAX_SOURCE_BYTES) {
+        const mime = file.type || (extension === "csv" ? "text/csv" : extension === "xlsx" ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : "application/octet-stream");
+        sourceFile = {
+          name: file.name,
+          type: mime,
+          size: file.size,
+          base64: arrayBufferToBase64(buffer),
+        };
+      }
       ingest(truncated ? headers.slice(0, MAX_COLUMNS) : headers, rows, {
         fileName: file.name,
         fileType: extension === "xlsx" || extension === "xls" ? "xlsx" : "csv",
         source: "upload",
         truncatedColumns: truncated,
+        sourceFile,
       });
     } catch (err) {
       setParsed(null);
@@ -183,11 +278,18 @@ export default function ImportClient({ adminName }: { adminName: string }) {
       });
       return raw;
     });
+    const fileName = `Pasted batch · ${new Date().toLocaleDateString("en-GB")}`;
+    const bytes = textToBytes(pasteText);
+    const sourceFile: SourceFilePayload | undefined =
+      bytes.byteLength <= MAX_SOURCE_BYTES
+        ? { name: `${fileName}.txt`, type: "text/plain", size: bytes.byteLength, base64: arrayBufferToBase64(bytes) }
+        : undefined;
     ingest(truncated ? headers.slice(0, MAX_COLUMNS) : headers, rows, {
-      fileName: `Pasted batch · ${new Date().toLocaleDateString("en-GB")}`,
+      fileName,
       fileType: "paste",
       source: "paste",
       truncatedColumns: truncated,
+      sourceFile,
     });
   }
 
@@ -211,6 +313,7 @@ export default function ImportClient({ adminName }: { adminName: string }) {
 
   async function startImport() {
     if (!parsed) return;
+    if (!canImport) return;
     if (!mappedCount) {
       setError("Map at least one column before importing.");
       return;
@@ -224,40 +327,90 @@ export default function ImportClient({ adminName }: { adminName: string }) {
       setError("None of the rows contain a name or registration number — check your column mapping.");
       return;
     }
+    const opId = newOperationId("import");
+    const totalBatches = Math.max(1, Math.ceil(records.length / 500));
     setBusy(true);
     setError("");
+    setQueuedNote("");
     setSummary(null);
-    setProgress({ batch: 0, totalBatches: Math.ceil(records.length / 500), processed: 0, inserted: 0, skipped: 0, duplicates: 0, failed: 0 });
+    setProgress({ batch: 0, totalBatches, processed: 0, inserted: 0, skipped: 0, duplicates: 0, failed: 0 });
     try {
       const result = await runImport({
         rows: records,
         fileName: parsed.fileName,
         fileType: parsed.fileType,
         source: parsed.source,
-        onProgress: setProgress,
+        opId,
+        sourceFile: parsed.sourceFile,
+        onProgress: (next) => setProgress(next),
       });
       setSummary(result);
       setParsed(null);
       window.dispatchEvent(new Event("meridian:records-changed"));
+      loadHistory();
     } catch (err) {
-      if (!navigator.onLine || (err instanceof Error && err.message === "Failed to fetch")) {
-        await queueOperation({
-          kind: "import",
-          fileName: parsed.fileName,
-          fileType: parsed.fileType,
-          source: parsed.source,
-          rows: records,
-          queuedAt: new Date().toISOString(),
-        });
-        setSummary({ importId: null, inserted: 0, updated: 0, skipped: 0, failed: 0, processed: 0, duplicates: 0, duplicateSamples: [], done: false });
-        setError(`Offline — ${nf.format(records.length)} rows were saved on this device and will sync automatically when the network returns.`);
-        setParsed(null);
-        refreshQueue();
+      if (err instanceof ImportProgressError) {
+        setSummary(err.totals);
+        const remaining = err.remainingRows.length;
+        const canQueue = remaining > 0 && (err.authRequired || err.code === "NETWORK" || err.code === "SERVER");
+        if (canQueue) {
+          const queued = await queueOperation({
+            kind: "import",
+            opId: err.baseOpId,
+            fileName: err.fileName,
+            fileType: err.fileType,
+            source: err.source,
+            rows: err.remainingRows,
+            importId: err.importId,
+            baseOpId: err.baseOpId,
+            startBatch: err.nextBatch,
+            totalBatches: err.totalBatches,
+            batchSize: err.batchSize,
+            sourceFile: err.sourceFile,
+            queuedAt: new Date().toISOString(),
+          });
+          if (!queued.id) {
+            setError(`${err.message}. Offline storage is unavailable, so the ${nf.format(remaining)} unsynced rows could not be queued.`);
+          } else if (err.authRequired) {
+            setQueuedNote(`Session expired — ${nf.format(remaining)} remaining row(s) were saved on this device. Sign in again, then press “Sync now” to finish the import.`);
+            setParsed(null);
+            refreshQueue();
+          } else {
+            setQueuedNote(`Connection interrupted — ${nf.format(remaining)} remaining row(s) were queued on this device and will resume from batch ${err.nextBatch + 1} of ${err.totalBatches} automatically.`);
+            setParsed(null);
+            refreshQueue();
+          }
+          loadHistory();
+        } else {
+          setError(err.message);
+          if (err.totals.processed > 0 && err.code !== "FORBIDDEN") {
+            setParsed(null);
+            loadHistory();
+          }
+        }
       } else {
         setError(err instanceof Error ? err.message : "Import failed");
       }
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function toggleImport(row: ImportHistoryRow) {
+    if (expandedImport === row.id) {
+      setExpandedImport(null);
+      return;
+    }
+    setExpandedImport(row.id);
+    if (importDetail[row.id]) return;
+    try {
+      const response = await fetch(`/api/admin/imports/${row.id}`, { cache: "no-store" });
+      const data = (await response.json()) as { ok?: boolean } & ImportDetail;
+      if (response.ok && data.ok) {
+        setImportDetail((current) => ({ ...current, [row.id]: { import: data.import, source: data.source } }));
+      }
+    } catch {
+      /* offline */
     }
   }
 
@@ -282,14 +435,28 @@ export default function ImportClient({ adminName }: { adminName: string }) {
         </div>
       ) : null}
 
+      {!canImport ? (
+        <div className="rounded-xl border border-[#f1e7df] bg-white px-4 py-3 text-xs leading-relaxed text-stone-600">
+          Your role can review import history{canViewSource ? " and download original source files" : ""} but cannot import new files.
+        </div>
+      ) : null}
+
+      {queuedNote ? (
+        <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800">{queuedNote}</p>
+      ) : null}
+
       {summary ? (
-        <div className={`card card-pad ${summary.importId ? "border-emerald-200 bg-emerald-50/40" : "border-amber-200 bg-amber-50/40"}`}>
-          <h3 className="text-base font-bold text-stone-900">{summary.importId ? "Import complete" : "Import queued offline"}</h3>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className={`card card-pad ${!queuedNote && summary.done ? "border-emerald-200 bg-emerald-50/40" : "border-amber-200 bg-amber-50/40"}`}>
+          <h3 className="text-base font-bold text-stone-900">
+            {!summary.done ? (queuedNote ? "Import queued to finish" : "Import stopped early") : summary.failed ? "Import complete with row issues" : "Import complete"}
+          </h3>
+          {summary.importId ? <p className="mt-1 text-[11px] text-stone-500">Import #{summary.importId}</p> : null}
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
             {[
               { label: "New records added", value: summary.inserted },
               { label: "Duplicates ignored", value: summary.duplicates },
               { label: "Invalid rows", value: summary.failed },
+              { label: "Rows added/skipped", value: summary.skipped },
               { label: "Rows processed", value: summary.processed },
             ].map((item) => (
               <div key={item.label} className="rounded-xl bg-white p-3 ring-1 ring-[#f1e7df]">
@@ -298,6 +465,30 @@ export default function ImportClient({ adminName }: { adminName: string }) {
               </div>
             ))}
           </div>
+          {summary.errors?.length ? (
+            <details className="mt-3 rounded-xl border border-[#f1e7df] bg-white p-3" open={summary.failed > 0 && summary.failed <= 20}>
+              <summary className="cursor-pointer text-xs font-semibold text-stone-700">
+                View row issues ({summary.failed})
+              </summary>
+              <ul className="mt-2 space-y-1 text-[11px] text-stone-600">
+                {summary.errors.map((item, index) => (
+                  <li key={`${item.memberId ?? "row"}-${index}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-1">
+                    <span className="font-medium text-stone-800">
+                      {item.name || item.memberId || (item.row ? `Row ${item.row}` : "Row")}
+                    </span>
+                    {item.memberId ? <span className="font-mono text-stone-500">{item.memberId}</span> : null}
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={`badge ${errorKindStyle(item.kind)}`}>{item.kind ?? "invalid"}</span>
+                      <span className="text-rose-700">{item.reason}</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {summary.failed > summary.errors.length ? (
+                <p className="mt-1 text-[11px] text-stone-400">…and {summary.failed - summary.errors.length} more row issue(s) recorded in the import report.</p>
+              ) : null}
+            </details>
+          ) : null}
           {summary.duplicateSamples.length ? (
             <details className="mt-3 rounded-xl border border-[#f1e7df] bg-white p-3">
               <summary className="cursor-pointer text-xs font-semibold text-stone-700">
@@ -319,14 +510,18 @@ export default function ImportClient({ adminName }: { adminName: string }) {
           ) : null}
           <div className="mt-4 flex flex-wrap gap-2">
             <Link href="/admin/records" className="btn-primary text-xs">Open directory</Link>
-            <button type="button" className="btn-secondary text-xs" onClick={() => setSummary(null)}>Import another file</button>
+            {canImport ? (
+              <button type="button" className="btn-secondary text-xs" onClick={() => { setSummary(null); setQueuedNote(""); loadHistory(); }}>
+                {queuedNote ? "Import another file" : "Dismiss"}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
 
       {error ? <p className="rounded-xl border border-rose-100 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700">{error}</p> : null}
 
-      {!parsed ? (
+      {canImport && !parsed ? (
         <div className="card overflow-hidden">
           <div className="flex border-b border-[#f1e7df]">
             {[
@@ -362,7 +557,7 @@ export default function ImportClient({ adminName }: { adminName: string }) {
                 <p className="mt-3 text-sm font-bold text-stone-900">Drop your Excel or CSV file here</p>
                 <p className="mt-1 max-w-md text-xs leading-relaxed text-stone-500">
                   .xlsx, .xls, .csv, .tsv and .txt · first sheet is imported · header row required · up to {nf.format(MAX_ROWS)} rows and {MAX_COLUMNS} columns.
-                  Parsing happens on this device before rows are sent to the register.
+                  Parsing happens on this device before rows are sent to the register. The original file (up to {Math.round(MAX_SOURCE_BYTES / (1024 * 1024))} MB) is stored unchanged with the import.
                 </p>
                 <button type="button" className="btn-primary mt-4 text-sm" onClick={() => inputRef.current?.click()} disabled={busy}>
                   {busy ? "Reading file…" : "Choose a file"}
@@ -402,7 +597,9 @@ export default function ImportClient({ adminName }: { adminName: string }) {
             )}
           </div>
         </div>
-      ) : (
+      ) : null}
+
+      {canImport && parsed ? (
         <div className="space-y-4">
           <div className="card card-pad">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -421,6 +618,11 @@ export default function ImportClient({ adminName }: { adminName: string }) {
               <div className="rounded-xl bg-stone-50 px-3 py-2"><p className="text-[10px] uppercase tracking-wide text-stone-400">Duplicate IDs in file</p><p className="text-sm font-bold text-stone-900">{nf.format(duplicateIds)}</p></div>
               <div className="rounded-xl bg-stone-50 px-3 py-2"><p className="text-[10px] uppercase tracking-wide text-stone-400">Source</p><p className="text-sm font-bold capitalize text-stone-900">{parsed.source}</p></div>
             </div>
+            <p className="mt-2 text-[11px] text-stone-500">
+              {parsed.sourceFile
+                ? `Original ${parsed.sourceFile.name} (${nf.format(parsed.sourceFile.size)} bytes) will be stored unchanged with this import.`
+                : `The source exceeds the ${Math.round(MAX_SOURCE_BYTES / (1024 * 1024))} MB retention limit, so only the parsed rows will be stored.`}
+            </p>
           </div>
 
           <div className="card overflow-hidden">
@@ -475,13 +677,13 @@ export default function ImportClient({ adminName }: { adminName: string }) {
                     <tr key={index} className="border-t border-stone-100">
                       <td className="td font-medium text-stone-800">
                         {fullNameOf(record) || <span className="text-rose-500">missing name</span>}
-                        <span className="block text-[10px] text-stone-400">{record.firstName || "Nil"} · {record.secondName || "Nil"} · {record.thirdName || "Nil"}</span>
+                        <span className="block text-[10px] text-stone-400">{record.firstName || NIL} · {record.secondName || NIL} · {record.thirdName || NIL}</span>
                       </td>
                       <td className="td font-mono text-xs">{record.memberId || <span className="text-stone-400">auto-generate</span>}</td>
-                      <td className="td text-xs">{record.grade || "Nil"}</td>
-                      <td className="td text-xs">{record.yearOfReg || "Nil"}</td>
-                      <td className="td max-w-[220px] truncate text-xs">{record.contactAddress || "Nil"}</td>
-                      <td className="td text-xs">{record.phone || "Nil"}<span className="block text-[10px] text-stone-400">{record.email || "Nil"}</span></td>
+                      <td className="td text-xs">{record.grade || NIL}</td>
+                      <td className="td text-xs">{record.yearOfReg || NIL}</td>
+                      <td className="td max-w-[220px] truncate text-xs">{record.contactAddress || NIL}</td>
+                      <td className="td text-xs">{record.phone || NIL}<span className="block text-[10px] text-stone-400">{record.email || NIL}</span></td>
                     </tr>
                   ))}
                 </tbody>
@@ -505,25 +707,125 @@ export default function ImportClient({ adminName }: { adminName: string }) {
             {progress ? (
               <div className="mt-4 rounded-xl border border-[#f1e7df] p-3">
                 <div className="flex items-center justify-between text-xs font-semibold text-stone-600">
-                  <span>{summary ? "Finished" : `Uploading batch ${progress.batch} of ${progress.totalBatches}`}</span>
+                  <span>{summary ? "Finished" : progress.batch >= progress.totalBatches ? "Finishing…" : `Uploading batch ${Math.min(progress.batch + 1, progress.totalBatches)} of ${progress.totalBatches}`}</span>
                   <span>{nf.format(progress.processed)} rows</span>
                 </div>
                 <div className="mt-2 h-2 overflow-hidden rounded-full bg-stone-100">
-                  <div className="h-full rounded-full bg-brand-500 transition-all" style={{ width: `${Math.round((progress.batch / Math.max(1, progress.totalBatches)) * 100)}%` }} />
+                  <div className="h-full rounded-full bg-brand-500 transition-all" style={{ width: `${Math.round((Math.min(progress.batch, progress.totalBatches) / Math.max(1, progress.totalBatches)) * 100)}%` }} />
                 </div>
                 <p className="mt-2 text-[11px] text-stone-500">New {progress.inserted} · Duplicates ignored {progress.duplicates} · Invalid {progress.failed}</p>
               </div>
             ) : null}
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11px] text-stone-500">Imported by {adminName}. {nf.format(validCount)} importable rows will be sent in batches of 500.</p>
+              <p className="text-[11px] text-stone-500">Imported by {adminName}. {nf.format(validCount)} importable rows will be sent in batches of 500; each batch is idempotent and retries resume from where they stopped.</p>
               <button type="button" className="btn-primary" onClick={startImport} disabled={busy}>
                 {busy ? "Uploading…" : `Upload ${nf.format(validCount)} rows`}
               </button>
             </div>
           </div>
         </div>
-      )}
+      ) : null}
+
+      {canViewHistory ? (
+        <div className="card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f1e7df] bg-[#fffdfb] px-4 py-3">
+            <div>
+              <h3 className="text-sm font-bold text-stone-900">Import history</h3>
+              <p className="text-[11px] text-stone-500">Original source files are stored unchanged with each import and can be downloaded for audit.</p>
+            </div>
+            <button type="button" className="text-[11px] font-semibold text-brand-700 hover:underline" onClick={loadHistory} disabled={historyLoading}>
+              {historyLoading ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+          <div className="overflow-x-auto scroll-thin">
+            <table className="w-full min-w-[860px]">
+              <thead>
+                <tr>
+                  <th className="th">File</th>
+                  <th className="th">When</th>
+                  <th className="th">By</th>
+                  <th className="th">Rows</th>
+                  <th className="th">Outcome</th>
+                  <th className="th text-right">Source</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.map((row) => {
+                  const detail = importDetail[row.id];
+                  const isOpen = expandedImport === row.id;
+                  const errors = detail?.import.errorDetails ?? [];
+                  return (
+                    <tr key={row.id} className="border-t border-stone-100 align-top">
+                      <td className="td">
+                        <button type="button" className="text-left font-semibold text-stone-800 hover:text-brand-700" onClick={() => toggleImport(row)}>
+                          {row.fileName}
+                        </button>
+                        <span className="block text-[10px] uppercase tracking-wide text-stone-400">
+                          #{row.id} · {row.fileType} · {row.status}
+                          {row.fileSize ? ` · ${nf.format(row.fileSize)} bytes` : ""}
+                        </span>
+                        {isOpen ? (
+                          <div className="mt-2 rounded-lg bg-stone-50 p-2 text-[11px] text-stone-600">
+                            {detail ? (
+                              <>
+                                {detail.source ? (
+                                  <p className="mb-1">
+                                    Source: <span className="font-mono">{detail.source.sha256.slice(0, 12)}…</span> · {nf.format(detail.source.sizeBytes)} bytes · {new Date(detail.source.createdAt).toLocaleString("en-GB")}
+                                  </p>
+                                ) : (
+                                  <p className="mb-1">No source file retained for this import.</p>
+                                )}
+                                {errors.length ? (
+                                  <ul className="space-y-1">
+                                    {errors.slice(0, 25).map((item, index) => (
+                                      <li key={index} className="flex flex-wrap gap-1.5">
+                                        <span className="font-medium text-stone-800">{item.name || item.memberId || (item.row ? `Row ${item.row}` : "Row")}</span>
+                                        <span className="text-rose-700">{item.reason}</span>
+                                      </li>
+                                    ))}
+                                    {errors.length > 25 ? <li className="text-stone-400">…and {errors.length - 25} more</li> : null}
+                                  </ul>
+                                ) : (
+                                  <p>No row issues recorded.</p>
+                                )}
+                              </>
+                            ) : (
+                              <p>Loading details…</p>
+                            )}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="td whitespace-nowrap text-xs text-stone-500">{new Date(row.createdAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</td>
+                      <td className="td text-xs text-stone-500">{row.createdByName ?? "—"}</td>
+                      <td className="td text-xs">
+                        {nf.format(row.rowsTotal)} total
+                        <span className="block text-[10px] text-stone-400">{row.rowsImported} new · {row.rowsSkipped} skipped · {row.rowsFailed} invalid</span>
+                      </td>
+                      <td className="td text-xs">
+                        <span className={`badge ${row.rowsFailed ? "bg-amber-50 text-amber-700 ring-amber-200" : "bg-emerald-50 text-emerald-700 ring-emerald-200"}`}>{row.status.replace(/_/g, " ")}</span>
+                        {row.errorCount ? <span className="ml-1 badge bg-rose-50 text-rose-700 ring-rose-200">{row.errorCount} issue{row.errorCount === 1 ? "" : "s"}</span> : null}
+                      </td>
+                      <td className="td text-right text-xs">
+                        {row.hasSource && canViewSource ? (
+                          <a href={`/api/admin/imports/${row.id}/source`} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">
+                            Download original
+                          </a>
+                        ) : (
+                          <span className="text-[11px] text-stone-400">{row.hasSource ? "Source retained" : "—"}</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {!history.length && !historyLoading ? (
+                  <tr><td colSpan={6} className="px-4 py-10 text-center text-sm text-stone-500">No imports recorded yet.</td></tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

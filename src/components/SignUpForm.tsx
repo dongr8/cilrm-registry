@@ -1,6 +1,11 @@
 "use client";
 
 import { useState } from "react";
+import {
+  ROLE_DESCRIPTIONS,
+  roleLabel,
+  type Role,
+} from "@/lib/permissions";
 
 export type SignUpValues = {
   name: string;
@@ -9,7 +14,7 @@ export type SignUpValues = {
   position: string;
   password: string;
   confirm: string;
-  role: "admin" | "root";
+  role: Role;
 };
 
 /**
@@ -19,6 +24,7 @@ export type SignUpValues = {
  */
 export default function SignUpForm({
   mode,
+  roles,
   canGrantRoot = false,
   busy = false,
   error = "",
@@ -27,6 +33,9 @@ export default function SignUpForm({
   onCancel,
 }: {
   mode: "root" | "admin";
+  /** Roles the signed-in actor is allowed to assign. */
+  roles?: Role[];
+  /** Legacy flag kept for callers that only distinguish root grants. */
   canGrantRoot?: boolean;
   busy?: boolean;
   error?: string;
@@ -34,6 +43,15 @@ export default function SignUpForm({
   onSubmit: (values: SignUpValues) => void | Promise<void>;
   onCancel?: () => void;
 }) {
+  const options: Role[] =
+    roles && roles.length
+      ? roles
+      : mode === "root"
+        ? ["root"]
+        : canGrantRoot
+          ? ["admin", "root"]
+          : ["editor", "viewer"];
+  const initialRole: Role = mode === "root" ? "root" : options.includes("admin") ? "admin" : options[0] ?? "editor";
   const [form, setForm] = useState<SignUpValues>({
     name: "",
     email: "",
@@ -41,13 +59,13 @@ export default function SignUpForm({
     position: "",
     password: "",
     confirm: "",
-    role: "admin",
+    role: initialRole,
   });
   const [localError, setLocalError] = useState("");
   const [show, setShow] = useState(false);
 
   const set =
-    (key: keyof SignUpValues) =>
+    (key: "name" | "email" | "phone" | "position" | "password" | "confirm") =>
     (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
       setForm((current) => ({ ...current, [key]: event.target.value }));
 
@@ -78,10 +96,19 @@ export default function SignUpForm({
       setLocalError("Passwords do not match");
       return;
     }
-    void onSubmit({ ...form, name: form.name.trim(), email: form.email.trim().toLowerCase(), phone: form.phone.trim(), position: form.position.trim() });
+    void onSubmit({
+      ...form,
+      role: mode === "root" ? "root" : form.role,
+      name: form.name.trim(),
+      email: form.email.trim().toLowerCase(),
+      phone: form.phone.trim(),
+      position: form.position.trim(),
+    });
   }
 
   const shown = error || localError;
+  const selectedRole = mode === "root" ? "root" : form.role;
+  const showRolePicker = mode === "admin" && options.length > 1;
 
   return (
     <form onSubmit={submit} className="space-y-4">
@@ -191,15 +218,26 @@ export default function SignUpForm({
         </div>
       </div>
 
-      {mode === "admin" && canGrantRoot ? (
+      {showRolePicker ? (
         <div>
           <label className="label" htmlFor="su-role">
             Role
           </label>
-          <select id="su-role" className="input" value={form.role} onChange={set("role")}>
-            <option value="admin">Administrator</option>
-            <option value="root">Root admin</option>
+          <select
+            id="su-role"
+            className="input"
+            value={form.role}
+            onChange={(event) => setForm((current) => ({ ...current, role: event.target.value as Role }))}
+          >
+            {options.map((role) => (
+              <option key={role} value={role}>
+                {roleLabel(role)}
+              </option>
+            ))}
           </select>
+          <p className="mt-1.5 rounded-lg bg-stone-50 px-3 py-2 text-[11px] leading-relaxed text-stone-600">
+            <strong className="text-stone-800">{roleLabel(selectedRole)}:</strong> {ROLE_DESCRIPTIONS[selectedRole]}
+          </p>
         </div>
       ) : null}
 
@@ -212,14 +250,15 @@ export default function SignUpForm({
           </button>
         ) : null}
         <button type="submit" className="btn-primary flex-1 py-3" disabled={busy}>
-          {busy ? "Creating account…" : submitLabel ?? (mode === "root" ? "Create root admin account" : "Create administrator account")}
+          {busy ? "Creating account…" : submitLabel ?? (mode === "root" ? "Create root admin account" : "Create account")}
         </button>
       </div>
 
       <p className="text-[11px] leading-relaxed text-stone-400">
-        One email per account — personal (Gmail, Yahoo, Outlook) or office. {mode === "root"
-          ? "This one-time registration creates the permanent root admin, which can never be removed."
-          : "Administrators can add or remove other administrators, but never the root admin."}
+        One email per account — personal (Gmail, Yahoo, Outlook) or office.{" "}
+        {mode === "root"
+          ? "This one-time registration creates the permanent root admin, which can never be removed, suspended or demoted."
+          : "Roles decide what the account can do across the registry. The root admin is permanent and can never be removed, suspended or demoted."}
       </p>
     </form>
   );

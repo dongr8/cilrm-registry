@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { FILE_FIELD_KEYS, MEMBER_FIELDS, MEMBER_STATUSES, MEMBER_CATEGORIES, NIL, display, enrichRecord, fullNameOf, matchesQuery, splitName, type MemberRecord } from "@/lib/member-schema";
 import { cacheGet, cacheSet, queueOperation } from "@/lib/offline-client";
+import { newOperationId } from "@/lib/import-client";
+import { roleLabel, type Permission } from "@/lib/permissions";
 import SearchAutocomplete, { type Suggestion } from "@/components/SearchAutocomplete";
 
 type MemberRow = {
@@ -23,6 +25,7 @@ type MemberRow = {
   category: string;
   status: string;
   region: string;
+  version: number;
   updatedAt: string;
   data: MemberRecord;
 };
@@ -37,6 +40,8 @@ type ListResponse = {
   facets?: { categories: string[]; statuses: string[]; regions: string[] };
 };
 
+class QueueSignal extends Error {}
+
 const emptyRecord = (): MemberRecord =>
   MEMBER_FIELDS.reduce((acc, field) => {
     acc[field.key] = "";
@@ -48,13 +53,22 @@ const statusTone = (status: string) => {
     case "active": return "bg-emerald-50 text-emerald-700 ring-emerald-200";
     case "pending": return "bg-amber-50 text-amber-700 ring-amber-200";
     case "expired": return "bg-rose-50 text-rose-700 ring-rose-200";
+    case "inactive": return "bg-stone-100 text-stone-500 ring-stone-300";
     default: return "bg-stone-100 text-stone-600 ring-stone-200";
   }
 };
 
 const nf = new Intl.NumberFormat("en-US");
 
-export default function RecordsClient({ role, adminName }: { role: string; adminName: string }) {
+export default function RecordsClient({
+  role,
+  permissions,
+  adminName,
+}: {
+  role: string;
+  permissions: Permission[];
+  adminName: string;
+}) {
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [status, setStatus] = useState("");
@@ -74,6 +88,15 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
   const [pendingDelete, setPendingDelete] = useState<MemberRow | null>(null);
   const [focusedId, setFocusedId] = useState<number | null>(null);
   const [offlineRows, setOfflineRows] = useState<MemberRow[]>([]);
+  const [conflict, setConflict] = useState<{ server: MemberRow; record: MemberRecord } | null>(null);
+
+  const canCreate = permissions.includes("records.create");
+  const canUpdate = permissions.includes("records.update");
+  const canDeactivate = permissions.includes("records.deactivate");
+  const canChangeMemberId = permissions.includes("records.changeMemberId");
+  const canExport = permissions.includes("records.export");
+  const canImport = permissions.includes("records.import");
+  const canManageLinks = permissions.includes("guestLinks.manage");
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -130,7 +153,7 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 5000);
+    const timer = setTimeout(() => setToast(null), 6000);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -192,44 +215,94 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
   }, [debounced, status, category, region]);
 
   function openCreate() {
+    if (!canCreate) return;
     setEditor({ mode: "create", record: emptyRecord() });
   }
 
   function openEdit(row: MemberRow) {
+    if (!canUpdate) return;
     const record = { ...emptyRecord(), ...row.data, memberId: row.memberId };
     setEditor({ mode: "edit", row, record });
   }
 
-  async function saveRecord() {
+  async function saveRecord(override?: { baseVersion?: number; opId?: string }) {
     if (!editor) return;
+    if (editor.mode === "create" && !canCreate) return;
+    if (editor.mode === "edit" && !canUpdate) return;
     const record = enrichRecord({ ...editor.record });
     if (!record.name?.trim() && !record.firstName?.trim() && !record.thirdName?.trim()) {
       setToast({ tone: "error", text: "Enter a name (or first/third name) before saving." });
       return;
     }
+    const isCreate = editor.mode === "create";
+    const opId = override?.opId ?? newOperationId("op");
+    const baseVersion = override?.baseVersion ?? editor.row?.version;
     setSaving(true);
     try {
-      const response = await fetch(editor.mode === "create" ? "/api/admin/records" : `/api/admin/records/${editor.row!.id}`, {
-        method: editor.mode === "create" ? "POST" : "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ record }),
-      });
-      const data = (await response.json()) as { ok?: boolean; error?: string; record?: MemberRow };
-      if (!response.ok || !data.ok) throw new Error(data.error ?? "Save failed");
-      setToast({ tone: "ok", text: `${record.memberId || record.name} saved to the register.` });
+      let response: Response;
+      try {
+        response = await fetch(isCreate ? "/api/admin/records" : `/api/admin/records/${editor.row!.id}`, {
+          method: isCreate ? "POST" : "PATCH",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": opId },
+          body: JSON.stringify(isCreate ? { record, opId } : { record, opId, version: baseVersion }),
+        });
+      } catch {
+        throw new QueueSignal("Server unreachable");
+      }
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        record?: MemberRow;
+      };
+      if (response.status === 409 && data.code === "VERSION_CONFLICT" && data.record) {
+        setConflict({ server: data.record, record });
+        return;
+      }
+      if (!response.ok || !data.ok) {
+        if (response.status >= 500) throw new QueueSignal(data.error ?? "Server unavailable");
+        throw new Error(data.error ?? "Save failed");
+      }
+      setConflict(null);
+      setToast({ tone: "ok", text: `${data.record?.memberId || record.memberId || record.name} saved to the register.` });
       setEditor(null);
       window.dispatchEvent(new Event("meridian:records-changed"));
       load();
     } catch (err) {
-      if (!navigator.onLine || (err instanceof Error && err.message === "Failed to fetch")) {
-        if (editor.mode === "create") {
-          await queueOperation({ kind: "create", record, queuedAt: new Date().toISOString() });
-          setToast({ tone: "warn", text: "Offline â€” new member saved on this device and queued for sync." });
+      const networkFailure =
+        err instanceof QueueSignal ||
+        !navigator.onLine ||
+        (err instanceof TypeError && /fetch|network/i.test(err.message));
+      if (networkFailure) {
+        if (isCreate) {
+          const queued = await queueOperation({ kind: "create", opId, record, queuedAt: new Date().toISOString() });
+          if (!queued.id) {
+            setToast({ tone: "error", text: "Offline storage is unavailable in this browser, so the change could not be queued." });
+            return;
+          }
+          setToast({ tone: "warn", text: "Offline — new member saved on this device and queued for sync." });
           setEditor(null);
         } else {
-          await queueOperation({ kind: "update", recordId: editor.row!.id, record, queuedAt: new Date().toISOString() });
-          setRows((current) => current.map((row) => (row.id === editor.row!.id ? { ...row, data: record, memberId: record.memberId || row.memberId, fullName: fullNameOf(record), status: record.status || row.status } : row)));
-          setToast({ tone: "warn", text: "Offline â€” changes saved on this device and queued for sync." });
+          const queued = await queueOperation({
+            kind: "update",
+            opId,
+            recordId: editor.row!.id,
+            record,
+            baseVersion,
+            queuedAt: new Date().toISOString(),
+          });
+          if (!queued.id) {
+            setToast({ tone: "error", text: "Offline storage is unavailable in this browser, so the change could not be queued." });
+            return;
+          }
+          setRows((current) =>
+            current.map((row) =>
+              row.id === editor.row!.id
+                ? { ...row, data: record, memberId: record.memberId || row.memberId, fullName: fullNameOf(record), status: record.status || row.status }
+                : row,
+            ),
+          );
+          setToast({ tone: "warn", text: "Offline — changes saved on this device and queued for sync." });
           setEditor(null);
         }
       } else {
@@ -240,8 +313,26 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
     }
   }
 
+  function resolveKeepServer() {
+    if (!conflict) return;
+    const server = conflict.server;
+    const record = { ...emptyRecord(), ...server.data, memberId: server.memberId };
+    setRows((current) => current.map((row) => (row.id === server.id ? server : row)));
+    setEditor({ mode: "edit", row: server, record });
+    setConflict(null);
+    setToast({ tone: "ok", text: "Loaded the latest server version into the editor." });
+  }
+
+  function resolveKeepMine() {
+    if (!conflict) return;
+    const serverVersion = conflict.server.version;
+    setConflict(null);
+    void saveRecord({ baseVersion: serverVersion, opId: newOperationId("op") });
+  }
+
   /** One click: create a permanent guest link for this record and copy it. */
   async function shareLink(row: MemberRow) {
+    if (!canManageLinks) return;
     try {
       const response = await fetch("/api/admin/guest-links", {
         method: "POST",
@@ -253,7 +344,7 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
       const url = `${window.location.origin}${data.link.url}`;
       try {
         await navigator.clipboard.writeText(url);
-        setToast({ tone: "ok", text: `Guest link for ${row.memberId} copied â€” paste it into WhatsApp, SMS or email.` });
+        setToast({ tone: "ok", text: `Guest link for ${row.memberId} copied — paste it into WhatsApp, SMS or email.` });
       } catch {
         setToast({ tone: "ok", text: `Guest link created: ${url}` });
       }
@@ -265,27 +356,60 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
     }
   }
 
-  async function confirmDelete() {
-    if (!pendingDelete) return;
+  async function confirmDeactivate() {
+    if (!pendingDelete || !canDeactivate) return;
     const row = pendingDelete;
     setPendingDelete(null);
+    const opId = newOperationId("op");
     try {
-      const response = await fetch(`/api/admin/records/${row.id}`, { method: "DELETE" });
-      const data = (await response.json()) as { ok?: boolean; error?: string };
-      if (!response.ok || !data.ok) throw new Error(data.error ?? "Delete failed");
-      setToast({ tone: "ok", text: `${row.memberId} removed from the register.` });
+      let response: Response;
+      try {
+        response = await fetch(`/api/admin/records/${row.id}?opId=${encodeURIComponent(opId)}`, {
+          method: "DELETE",
+          headers: { "Idempotency-Key": opId },
+        });
+      } catch {
+        throw new QueueSignal("Server unreachable");
+      }
+      const data = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string; record?: MemberRow };
+      if (!response.ok || !data.ok) {
+        if (response.status >= 500) throw new QueueSignal(data.error ?? "Server unavailable");
+        throw new Error(data.error ?? "Deactivate failed");
+      }
+      setRows((current) =>
+        current.map((item) =>
+          item.id === row.id
+            ? { ...item, status: "Inactive", data: { ...item.data, status: "Inactive" }, version: data.record?.version ?? item.version }
+            : item,
+        ),
+      );
+      setToast({ tone: "ok", text: `${row.memberId} marked Inactive. The record is retained and can be reactivated by editing its status.` });
       window.dispatchEvent(new Event("meridian:records-changed"));
       load();
     } catch (err) {
-      if (!navigator.onLine || (err instanceof Error && err.message === "Failed to fetch")) {
-        await queueOperation({ kind: "delete", recordId: row.id, queuedAt: new Date().toISOString() });
-        setRows((current) => current.filter((item) => item.id !== row.id));
-        setToast({ tone: "warn", text: "Offline â€” deletion queued; the record will be removed on sync." });
+      const networkFailure =
+        err instanceof QueueSignal ||
+        !navigator.onLine ||
+        (err instanceof TypeError && /fetch|network/i.test(err.message));
+      if (networkFailure) {
+        const queued = await queueOperation({ kind: "delete", opId, recordId: row.id, queuedAt: new Date().toISOString() });
+        if (!queued.id) {
+          setToast({ tone: "error", text: "Offline storage is unavailable in this browser, so the change could not be queued." });
+          return;
+        }
+        setRows((current) =>
+          current.map((item) =>
+            item.id === row.id ? { ...item, status: "Inactive", data: { ...item.data, status: "Inactive" } } : item,
+          ),
+        );
+        setToast({ tone: "warn", text: "Offline — deactivation queued; the record will be marked Inactive on sync." });
       } else {
-        setToast({ tone: "error", text: err instanceof Error ? err.message : "Delete failed" });
+        setToast({ tone: "error", text: err instanceof Error ? err.message : "Deactivate failed" });
       }
     }
   }
+
+  const memberIdLocked = !canChangeMemberId;
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-4">
@@ -294,16 +418,22 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
           <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600">Records menu</p>
           <h2 className="mt-1 text-2xl font-black tracking-tight text-stone-900">Membership directory</h2>
           <p className="mt-1 text-sm text-stone-500">
-            {nf.format(total)} record{total === 1 ? "" : "s"} Â· signed in as {adminName} ({role === "root" ? "root admin" : "admin"})
+            {nf.format(total)} record{total === 1 ? "" : "s"} · signed in as {adminName} ({roleLabel(role)})
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <a href={exportHref} className="btn-secondary text-xs sm:text-sm">
-            <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v4h16v-4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-            Export CSV
-          </a>
-          <Link href="/admin/import" className="btn-secondary text-xs sm:text-sm">Import file</Link>
-          <button type="button" onClick={openCreate} className="btn-primary text-xs sm:text-sm">+ Add member</button>
+          {canExport ? (
+            <a href={exportHref} className="btn-secondary text-xs sm:text-sm">
+              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v4h16v-4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              Export CSV
+            </a>
+          ) : null}
+          {canImport ? (
+            <Link href="/admin/import" className="btn-secondary text-xs sm:text-sm">Import file</Link>
+          ) : null}
+          {canCreate ? (
+            <button type="button" onClick={openCreate} className="btn-primary text-xs sm:text-sm">+ Add member</button>
+          ) : null}
         </div>
       </div>
 
@@ -318,7 +448,8 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
 
       {offline ? (
         <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800">
-          Offline â€” showing the register copy saved on this device. Edits, deletions and additions are queued and sync automatically.
+          Offline — showing the register copy saved on this device.
+          {canCreate || canUpdate || canDeactivate ? " Edits, deactivations and additions are queued and sync automatically." : " Changes are read-only for your role."}
         </p>
       ) : null}
       {toast ? (
@@ -338,7 +469,7 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
               onSubmit={() => { setFocusedId(null); load(); }}
               offlineSource={offlineSuggest}
               endpoint="/api/admin/records/suggest"
-              placeholder="Start typing a name, reg. number, phone, e-mail or addressâ€¦"
+              placeholder="Start typing a name, reg. number, phone, e-mail or address…"
               ariaLabel="Search member records"
             />
             <div className="grid grid-cols-2 gap-2 lg:flex">
@@ -356,13 +487,13 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
               </select>
               <select className="input lg:w-36" value={sort} onChange={(event) => setSort(event.target.value)}>
                 <option value="recent">Recently updated</option>
-                <option value="name">Name Aâ€“Z</option>
+                <option value="name">Name A–Z</option>
                 <option value="memberId">Reg. number</option>
               </select>
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
-            <span>{loading ? "Loading registerâ€¦" : `Showing ${rows.length ? (page - 1) * pageSize + 1 : 0}â€“${Math.min(page * pageSize, total)} of ${nf.format(total)}`}</span>
+            <span>{loading ? "Loading register…" : `Showing ${rows.length ? (page - 1) * pageSize + 1 : 0}–${Math.min(page * pageSize, total)} of ${nf.format(total)}`}</span>
             <span className="flex items-center gap-2">
               Rows
               <select className="rounded-lg border border-[#e6d9ce] bg-white px-2 py-1 text-[11px]" value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }}>
@@ -376,7 +507,7 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
           <table className="w-full min-w-[900px] border-separate border-spacing-0">
             <thead className="bg-[#fffdfb]">
               <tr>
-                <th className="th">Name (First Â· Second Â· Third)</th>
+                <th className="th">Name (First · Second · Third)</th>
                 <th className="th">Reg. Number</th>
                 <th className="th">Grade</th>
                 <th className="th">Cert.</th>
@@ -390,13 +521,20 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
               {rows.map((row) => (
                 <tr key={row.id} className="border-t border-stone-100 transition hover:bg-brand-50/40">
                   <td className="td">
-                    <button type="button" onClick={() => openEdit(row)} className="text-left">
-                      <span className="block font-semibold text-stone-900 hover:text-brand-700">{fullNameOf(row.data, row.fullName) || NIL}</span>
-                      <span className="block text-[10px] uppercase tracking-wide text-stone-400">{display(row.data.name)}</span>
-                    </button>
+                    {canUpdate ? (
+                      <button type="button" onClick={() => openEdit(row)} className="text-left">
+                        <span className="block font-semibold text-stone-900 hover:text-brand-700">{fullNameOf(row.data, row.fullName) || NIL}</span>
+                        <span className="block text-[10px] uppercase tracking-wide text-stone-400">{display(row.data.name)}</span>
+                      </button>
+                    ) : (
+                      <span className="block">
+                        <span className="block font-semibold text-stone-900">{fullNameOf(row.data, row.fullName) || NIL}</span>
+                        <span className="block text-[10px] uppercase tracking-wide text-stone-400">{display(row.data.name)}</span>
+                      </span>
+                    )}
                   </td>
                   <td className="td font-mono text-xs text-stone-600">{display(row.memberId)}</td>
-                  <td className="td text-xs"><span className={`badge ${statusTone(row.status)}`}>{display(row.grade)}</span></td>
+                  <td className="td text-xs"><span className={`badge ${statusTone(row.grade)}`}>{display(row.grade)}</span></td>
                   <td className="td text-xs">{display(row.certificateCollected)}</td>
                   <td className="td text-xs">{display(row.yearOfReg)}</td>
                   <td className="td text-xs"><span className="block max-w-[240px] truncate" title={row.contactAddress}>{display(row.contactAddress)}</span>
@@ -407,11 +545,17 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
                     <span className="block max-w-[190px] truncate text-[10px] text-stone-400">{display(row.email)}</span>
                   </td>
                   <td className="td text-right">
-                    <div className="inline-flex gap-1">
-                      <button type="button" onClick={() => openEdit(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">Edit</button>
-                      <button type="button" onClick={() => shareLink(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50">Link</button>
+                    <div className="inline-flex flex-wrap justify-end gap-1">
+                      {canUpdate ? (
+                        <button type="button" onClick={() => openEdit(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">Edit</button>
+                      ) : null}
+                      {canManageLinks ? (
+                        <button type="button" onClick={() => shareLink(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50">Link</button>
+                      ) : null}
                       <a href={`/admin/records/${row.id}/print`} target="_blank" rel="noreferrer" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100">Print</a>
-                      <button type="button" onClick={() => setPendingDelete(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50">Delete</button>
+                      {canDeactivate && row.status !== "Inactive" ? (
+                        <button type="button" onClick={() => setPendingDelete(row)} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50">Deactivate</button>
+                      ) : null}
                     </div>
                   </td>
                 </tr>
@@ -427,34 +571,66 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
         <ul className="divide-y divide-stone-100 md:hidden">
           {rows.map((row) => (
             <li key={row.id} className="p-3">
-              <button type="button" onClick={() => openEdit(row)} className="block w-full text-left">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-bold text-stone-900">{fullNameOf(row.data, row.fullName) || NIL}</p>
-                    <p className="truncate font-mono text-[11px] text-stone-500">{display(row.memberId)}</p>
+              {canUpdate ? (
+                <button type="button" onClick={() => openEdit(row)} className="block w-full text-left">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-bold text-stone-900">{fullNameOf(row.data, row.fullName) || NIL}</p>
+                      <p className="truncate font-mono text-[11px] text-stone-500">{display(row.memberId)}</p>
+                    </div>
+                    <span className={`badge shrink-0 ${statusTone(row.grade)}`}>{display(row.grade)}</span>
                   </div>
-                  <span className={`badge shrink-0 ${statusTone(row.status)}`}>{display(row.grade)}</span>
+                  <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                    <div className="col-span-2 min-w-0">
+                      <dt className="text-stone-400">Address</dt>
+                      <dd className="truncate text-stone-700">{display(row.contactAddress)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-stone-400">Tel</dt>
+                      <dd className="truncate text-stone-700">{display(row.phone)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-stone-400">Year</dt>
+                      <dd className="truncate text-stone-700">{display(row.yearOfReg)}</dd>
+                    </div>
+                  </dl>
+                </button>
+              ) : (
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-bold text-stone-900">{fullNameOf(row.data, row.fullName) || NIL}</p>
+                      <p className="truncate font-mono text-[11px] text-stone-500">{display(row.memberId)}</p>
+                    </div>
+                    <span className={`badge shrink-0 ${statusTone(row.grade)}`}>{display(row.grade)}</span>
+                  </div>
+                  <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                    <div className="col-span-2 min-w-0">
+                      <dt className="text-stone-400">Address</dt>
+                      <dd className="truncate text-stone-700">{display(row.contactAddress)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-stone-400">Tel</dt>
+                      <dd className="truncate text-stone-700">{display(row.phone)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-stone-400">Year</dt>
+                      <dd className="truncate text-stone-700">{display(row.yearOfReg)}</dd>
+                    </div>
+                  </dl>
                 </div>
-                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
-                  <div className="col-span-2 min-w-0">
-                    <dt className="text-stone-400">Address</dt>
-                    <dd className="truncate text-stone-700">{display(row.contactAddress)}</dd>
-                  </div>
-                  <div className="min-w-0">
-                    <dt className="text-stone-400">Tel</dt>
-                    <dd className="truncate text-stone-700">{display(row.phone)}</dd>
-                  </div>
-                  <div className="min-w-0">
-                    <dt className="text-stone-400">Year</dt>
-                    <dd className="truncate text-stone-700">{display(row.yearOfReg)}</dd>
-                  </div>
-                </dl>
-              </button>
+              )}
               <div className="mt-2 flex flex-wrap gap-1.5">
-                <button type="button" onClick={() => openEdit(row)} className="rounded-lg bg-brand-50 px-2.5 py-1.5 text-[11px] font-semibold text-brand-700">Edit</button>
-                <button type="button" onClick={() => shareLink(row)} className="rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700">Link</button>
+                {canUpdate ? (
+                  <button type="button" onClick={() => openEdit(row)} className="rounded-lg bg-brand-50 px-2.5 py-1.5 text-[11px] font-semibold text-brand-700">Edit</button>
+                ) : null}
+                {canManageLinks ? (
+                  <button type="button" onClick={() => shareLink(row)} className="rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700">Link</button>
+                ) : null}
                 <a href={`/admin/records/${row.id}/print`} target="_blank" rel="noreferrer" className="rounded-lg bg-stone-100 px-2.5 py-1.5 text-[11px] font-semibold text-stone-600">Print</a>
-                <button type="button" onClick={() => setPendingDelete(row)} className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600">Delete</button>
+                {canDeactivate && row.status !== "Inactive" ? (
+                  <button type="button" onClick={() => setPendingDelete(row)} className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600">Deactivate</button>
+                ) : null}
               </div>
             </li>
           ))}
@@ -480,12 +656,12 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
                 <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-brand-600">{editor.mode === "create" ? "New record" : "Edit record"}</p>
                 <h3 className="text-lg font-bold text-stone-900">{editor.mode === "create" ? "Add a member" : `${editor.row?.memberId}`}</h3>
               </div>
-              <button type="button" className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100" onClick={() => setEditor(null)} aria-label="Close">âœ•</button>
+              <button type="button" className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100" onClick={() => setEditor(null)} aria-label="Close">✕</button>
             </div>
             <div className="flex-1 overflow-y-auto scroll-thin px-4 py-4 sm:px-5">
               <div className="mb-3 rounded-xl border border-brand-200 bg-brand-50/60 px-3 py-2 text-[11px] leading-relaxed text-brand-900">
                 Editing the <strong>Name</strong> cell automatically refreshes First / Second / Third name. The original file value is kept in the
-                Name field; blank fields display as <strong>Nil</strong>.
+                Name field; blank fields display as <strong>NIL</strong>.
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {[...MEMBER_FIELDS].sort((a, b) => {
@@ -496,14 +672,14 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
                   <div key={field.key}>
                     <label className="label" htmlFor={`field-${field.key}`}>
                       {field.label}
-                      {field.key === "memberId" ? (editor.mode === "create" ? " — enter manually, or leave blank to auto-generate" : role === "root" ? " — editable by root" : " — root admin only") : ""}
+                      {field.key === "memberId" ? (editor.mode === "create" ? " — enter manually, or leave blank to auto-generate" : canChangeMemberId ? " — editable (root)" : " — root admin only") : ""}
                     </label>
                     {field.key === "status" ? (
                       <select id={`field-${field.key}`} className="input" value={editor.record[field.key] ?? ""} onChange={(event) => setEditor((current) => current ? { ...current, record: { ...current.record, [field.key]: event.target.value } } : current)}>
                         <option value="">Select status</option>
                         {MEMBER_STATUSES.map((option) => <option key={option} value={option}>{option}</option>)}
                       </select>
-                    ) : field.key === "memberId" && editor.mode === "edit" && role !== "root" ? (
+                    ) : field.key === "memberId" && editor.mode === "edit" && memberIdLocked ? (
                       <input id={`field-${field.key}`} className="input bg-stone-100 text-stone-500" value={editor.record[field.key] ?? ""} readOnly />
                     ) : field.key === "category" || field.key === "grade" ? (
                       <input id={`field-${field.key}`} list="category-options" className="input" value={editor.record[field.key] ?? ""} onChange={(event) => setEditor((current) => current ? { ...current, record: { ...current.record, [field.key]: event.target.value } } : current)} />
@@ -537,15 +713,37 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
                 <datalist id="category-options">{MEMBER_CATEGORIES.map((option) => <option key={option} value={option} />)}</datalist>
               </div>
               <p className="mt-3 rounded-lg bg-brand-50 px-3 py-2 text-[11px] text-brand-800">
-                Preview: <strong>{display(editor.record.firstName)}</strong> Â· <strong>{display(editor.record.secondName)}</strong> Â· <strong>{display(editor.record.thirdName)}</strong>. All {MEMBER_FIELDS.length} fields are stored in the original import format. Membership / registration numbers can only be changed by the root admin â€” contact root if a number is wrong.
+                Preview: <strong>{display(editor.record.firstName)}</strong> · <strong>{display(editor.record.secondName)}</strong> · <strong>{display(editor.record.thirdName)}</strong>. All {MEMBER_FIELDS.length} fields are stored in the original import format.
+                {canChangeMemberId ? " Membership / registration numbers can be edited by root." : " Membership / registration numbers can only be changed by the root admin — contact root if a number is wrong."}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#f1e7df] px-5 py-4">
-              <span className="text-[11px] text-stone-400">Tip: paste a phone tail or email â€” guests verify with those.</span>
+              <span className="text-[11px] text-stone-400">Tip: paste a phone tail or email — guests verify with those.</span>
               <div className="flex gap-2">
                 <button type="button" className="btn-secondary" onClick={() => setEditor(null)}>Cancel</button>
-                <button type="button" className="btn-primary" onClick={saveRecord} disabled={saving}>{saving ? "Savingâ€¦" : "Save record"}</button>
+                <button type="button" className="btn-primary" onClick={() => void saveRecord()} disabled={saving}>{saving ? "Saving…" : "Save record"}</button>
               </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {conflict ? (
+        <div className="fixed inset-0 z-[55] flex items-center justify-center bg-stone-900/40 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
+            <h3 className="text-lg font-bold text-stone-900">This record changed on another device</h3>
+            <p className="mt-1 text-sm leading-relaxed text-stone-600">
+              The server now holds a newer version of <strong>{conflict.server.memberId}</strong>. Choose whether to discard your edit and load the
+              server version, or overwrite the server version with your changes.
+            </p>
+            <div className="mt-3 rounded-xl bg-stone-50 p-3 text-[11px] leading-relaxed text-stone-600">
+              <p><strong className="text-stone-800">Server version:</strong> v{conflict.server.version} · last updated {new Date(conflict.server.updatedAt).toLocaleString("en-GB")}</p>
+              <p className="mt-1"><strong className="text-stone-800">Your edit:</strong> {conflict.record.name || fullNameOf(conflict.record) || conflict.record.memberId || "untitled"}</p>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary flex-1 text-xs" onClick={() => setConflict(null)}>Cancel</button>
+              <button type="button" className="btn-secondary flex-1 text-xs" onClick={resolveKeepServer}>Load server version</button>
+              <button type="button" className="btn-primary flex-1 text-xs" onClick={resolveKeepMine} disabled={saving}>Overwrite with mine</button>
             </div>
           </div>
         </div>
@@ -554,11 +752,14 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
       {pendingDelete ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
-            <h3 className="text-lg font-bold text-stone-900">Delete this record?</h3>
-            <p className="mt-1 text-sm text-stone-600">{fullNameOf(pendingDelete.data, pendingDelete.fullName) || NIL} Â· {pendingDelete.memberId}. This is logged and cannot be undone from the app â€” restore from a vault snapshot if needed.</p>
+            <h3 className="text-lg font-bold text-stone-900">Mark this record Inactive?</h3>
+            <p className="mt-1 text-sm text-stone-600">
+              {fullNameOf(pendingDelete.data, pendingDelete.fullName) || NIL} · {pendingDelete.memberId}. The record is kept in the register with status
+              Inactive — nothing is erased — and the change is written to the audit log. You can reactivate it later by editing its status.
+            </p>
             <div className="mt-4 flex gap-2">
               <button type="button" className="btn-secondary flex-1" onClick={() => setPendingDelete(null)}>Cancel</button>
-              <button type="button" className="btn-danger flex-1" onClick={confirmDelete}>Delete record</button>
+              <button type="button" className="btn-danger flex-1" onClick={() => void confirmDeactivate()}>Mark Inactive</button>
             </div>
           </div>
         </div>
@@ -566,4 +767,3 @@ export default function RecordsClient({ role, adminName }: { role: string; admin
     </div>
   );
 }
-// cache-bust 

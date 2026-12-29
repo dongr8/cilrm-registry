@@ -1,14 +1,14 @@
 import { asc, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { members } from "@/db/schema";
-import { getSessionAdmin, unauthorized } from "@/lib/auth";
+import { authorize } from "@/lib/guard";
 
 export const dynamic = "force-dynamic";
 
 /** Paginated full register download used to prepare an admin device for offline work. */
 export async function GET(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("records.view", "Download offline register pack");
+  if (!gate.ok) return gate.response;
   const url = new URL(request.url);
   const offset = Math.max(0, Number(url.searchParams.get("offset") ?? 0));
   const limit = Math.min(2000, Math.max(100, Number(url.searchParams.get("limit") ?? 1000)));
@@ -41,6 +41,7 @@ export async function GET(request: Request) {
       category: row.category,
       status: row.status,
       region: row.region,
+      version: row.version,
       updatedAt: row.updatedAt,
       data: row.data,
     })),

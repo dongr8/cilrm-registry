@@ -1,14 +1,16 @@
-import { desc, eq, sql, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { members } from "@/db/schema";
-import { getSessionAdmin, logAudit, unauthorized } from "@/lib/auth";
+import { logAudit } from "@/lib/auth";
+import { authorize, permissionDenied } from "@/lib/guard";
+import { claimOperation, normalizeOpId, operationInProgressResponse } from "@/lib/idempotency";
 import { buildSearchConditions, generateMemberId, sanitizeRecord, toMemberColumns } from "@/lib/members";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("records.view", "List member records");
+  if (!gate.ok) return gate.response;
 
   const url = new URL(request.url);
   const q = url.searchParams.get("q") ?? "";
@@ -52,44 +54,145 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
-  const body = (await request.json().catch(() => ({}))) as { record?: Record<string, unknown>; clientRef?: string };
+  const gate = await authorize("records.create", "Create member record");
+  if (!gate.ok) return gate.response;
+  const admin = gate.admin;
+
+  const body = (await request.json().catch(() => ({}))) as {
+    record?: Record<string, unknown>;
+    opId?: string;
+    clientRef?: string;
+  };
+  const opId = normalizeOpId(body.opId ?? body.clientRef ?? request.headers.get("Idempotency-Key"));
+  const claim = await claimOperation(opId, admin.id, "record.create");
+  if (claim.state === "done") {
+    return Response.json({ ok: true, ...claim.result, replayed: true });
+  }
+  if (claim.state === "busy") return operationInProgressResponse();
+
   const record = sanitizeRecord(body.record);
   if (!record.name && !record.firstName && !record.thirdName && !record.memberId) {
-    return Response.json({ ok: false, error: "Provide at least a name or registration number" }, { status: 400 });
+    await claim.release();
+    await logAudit(admin, "Create member record failed", "Missing name and registration number", {
+      result: "failed",
+      resourceType: "member",
+      resourceId: record.memberId || null,
+      metadata: { reason: "validation" },
+    });
+    return Response.json({ ok: false, error: "Provide at least a name or registration number", code: "VALIDATION" }, { status: 400 });
   }
   if (!record.memberId) record.memberId = generateMemberId(Math.floor(Math.random() * 99999));
 
   const duplicate = await db.select({ id: members.id }).from(members).where(eq(members.memberId, record.memberId)).limit(1);
   if (duplicate[0]) {
-    return Response.json({ ok: false, error: `Member ID ${record.memberId} already exists`, conflict: true }, { status: 409 });
+    await claim.release();
+    await logAudit(admin, "Create member record failed", `${record.memberId} already exists`, {
+      result: "failed",
+      resourceType: "member",
+      resourceId: record.memberId,
+      metadata: { reason: "duplicate_member_id" },
+    });
+    return Response.json(
+      { ok: false, error: `Member ID ${record.memberId} already exists`, conflict: true, code: "DUPLICATE_MEMBER_ID" },
+      { status: 409 },
+    );
   }
 
-  const inserted = await db
-    .insert(members)
-    .values({ memberId: record.memberId, ...toMemberColumns(record) })
-    .returning();
-  await logAudit(admin, "Created member record", record.memberId);
-  return Response.json({ ok: true, record: inserted[0], clientRef: body.clientRef });
+  try {
+    const inserted = await db
+      .insert(members)
+      .values({ memberId: record.memberId, ...toMemberColumns(record) })
+      .returning();
+    const created = inserted[0];
+    await logAudit(admin, "Created member record", record.memberId, {
+      result: "success",
+      resourceType: "member",
+      resourceId: created.id,
+      metadata: { memberId: created.memberId, name: created.fullName || created.name, importId: created.importId },
+    });
+    const result = { record: created, clientRef: opId ?? undefined };
+    await claim.finish(result, created.id);
+    return Response.json({ ok: true, ...result });
+  } catch (error) {
+    await claim.release();
+    const message = (error as Error).message ?? "Unable to create record";
+    await logAudit(admin, "Create member record failed", `${record.memberId} · ${message}`, {
+      result: "failed",
+      resourceType: "member",
+      resourceId: record.memberId,
+      metadata: { reason: "server_error" },
+    });
+    if ((error as { code?: string }).code === "23505") {
+      return Response.json(
+        { ok: false, error: `Member ID ${record.memberId} already exists`, conflict: true, code: "DUPLICATE_MEMBER_ID" },
+        { status: 409 },
+      );
+    }
+    return Response.json({ ok: false, error: "Unable to create record" }, { status: 500 });
+  }
 }
 
 export async function DELETE(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
-  const body = (await request.json().catch(() => ({}))) as { ids?: number[]; all?: boolean };
-  // Any approved admin may delete records; clearing the whole register stays root-only.
-  if (body.all && admin.role !== "root") {
-    return Response.json({ ok: false, error: "Only the root admin can clear the entire register" }, { status: 403 });
-  }
+  const body = (await request.json().catch(() => ({}))) as { ids?: number[]; all?: boolean; opId?: string; clientRef?: string };
+
   if (body.all) {
-    await db.delete(members);
-    await logAudit(admin, "Cleared entire register");
-    return Response.json({ ok: true, cleared: true });
+    const gate = await authorize("records.clearAll", "Deactivate entire register");
+    if (!gate.ok) return gate.response;
+    const admin = gate.admin;
+    if (gate.role !== "root") {
+      return permissionDenied("records.clearAll", "Only the root admin can deactivate the entire register");
+    }
+    // Soft operation: every active record is marked Inactive instead of being erased.
+    const deactivated = await db
+      .update(members)
+      .set({
+        status: "Inactive",
+        data: sql`${members.data} || '{"status":"Inactive"}'::jsonb`,
+        version: sql`${members.version} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(sql`${members.status} <> 'Inactive'`)
+      .returning({ id: members.id, memberId: members.memberId });
+    await logAudit(admin, "Deactivated entire register", `${deactivated.length} record(s) marked Inactive`, {
+      result: "success",
+      resourceType: "register",
+      resourceId: "all",
+      metadata: { deactivated: deactivated.length },
+    });
+    return Response.json({ ok: true, cleared: true, deactivated: deactivated.length });
   }
+
+  const gate = await authorize("records.deactivate", "Deactivate member records");
+  if (!gate.ok) return gate.response;
+  const admin = gate.admin;
+
   const ids = (body.ids ?? []).map(Number).filter((id) => Number.isFinite(id));
-  if (!ids.length) return Response.json({ ok: false, error: "No records selected" }, { status: 400 });
-  await db.delete(members).where(inArray(members.id, ids));
-  await logAudit(admin, "Deleted member records", `${ids.length} record(s)`);
-  return Response.json({ ok: true, deleted: ids.length });
+  if (!ids.length) return Response.json({ ok: false, error: "No records selected", code: "VALIDATION" }, { status: 400 });
+
+  const existing = await db
+    .select({ id: members.id, memberId: members.memberId, status: members.status })
+    .from(members)
+    .where(inArray(members.id, ids));
+  const toDeactivate = existing.filter((row) => row.status !== "Inactive").map((row) => row.id);
+
+  let updated: { id: number; memberId: string; status: string }[] = [];
+  if (toDeactivate.length) {
+    updated = await db
+      .update(members)
+      .set({
+        status: "Inactive",
+        version: sql`${members.version} + 1`,
+        updatedAt: new Date(),
+        data: sql`${members.data} || '{"status":"Inactive"}'::jsonb`,
+      })
+      .where(and(inArray(members.id, toDeactivate)))
+      .returning({ id: members.id, memberId: members.memberId, status: members.status });
+  }
+  await logAudit(admin, "Deactivated member records", `${updated.length} record(s) marked Inactive`, {
+    result: "success",
+    resourceType: "member",
+    resourceId: updated.map((row) => row.memberId).slice(0, 20).join(", "),
+    metadata: { ids: updated.map((row) => row.id), memberIds: updated.map((row) => row.memberId).slice(0, 50) },
+  });
+  return Response.json({ ok: true, deactivated: updated.length, records: updated });
 }

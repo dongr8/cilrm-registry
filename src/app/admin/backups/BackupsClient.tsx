@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import type { Permission } from "@/lib/permissions";
 
 type Snapshot = {
   id: number;
@@ -25,6 +26,13 @@ type BackupsResponse = {
   engine: { autoBackup: boolean; backupFrequency: string; lastAutoBackupAt: string | null; storage: string };
 };
 
+type RestoreResult = {
+  restored?: number;
+  label?: string;
+  previousCount?: number;
+  preRestoreBackupId?: number;
+};
+
 const nf = new Intl.NumberFormat("en-US");
 
 function formatBytes(bytes: number) {
@@ -33,12 +41,17 @@ function formatBytes(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-export default function BackupsClient({ role }: { role: string }) {
+export default function BackupsClient({ permissions }: { permissions: Permission[] }) {
   const [data, setData] = useState<BackupsResponse | null>(null);
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [confirmRestore, setConfirmRestore] = useState<Snapshot | null>(null);
+  const canExport = permissions.includes("records.export");
+  const canCreate = permissions.includes("backups.create");
+  const canDownload = permissions.includes("backups.download");
+  const canRestore = permissions.includes("backups.restore");
+  const canDelete = permissions.includes("backups.delete");
 
   const load = useCallback(async () => {
     try {
@@ -61,6 +74,7 @@ export default function BackupsClient({ role }: { role: string }) {
   }, [message]);
 
   async function createSnapshot() {
+    if (!canCreate) return;
     setBusy(true);
     try {
       const response = await fetch("/api/admin/backups", {
@@ -81,6 +95,7 @@ export default function BackupsClient({ role }: { role: string }) {
   }
 
   async function restore(snapshot: Snapshot) {
+    if (!canRestore) return;
     setConfirmRestore(null);
     setBusy(true);
     try {
@@ -89,9 +104,10 @@ export default function BackupsClient({ role }: { role: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "restore", id: snapshot.id }),
       });
-      const payload = (await response.json()) as { ok?: boolean; error?: string; restored?: number };
+      const payload = (await response.json()) as { ok?: boolean; error?: string } & RestoreResult;
       if (!response.ok || !payload.ok) throw new Error(payload.error ?? "Restore failed");
-      setMessage({ tone: "ok", text: `Register restored from “${snapshot.label}” · ${nf.format(payload.restored ?? 0)} rows.` });
+      const safety = payload.preRestoreBackupId ? ` A pre-restore safety snapshot (#${payload.preRestoreBackupId}) of the previous register was saved first.` : "";
+      setMessage({ tone: "ok", text: `Register restored from “${payload.label ?? snapshot.label}” · ${nf.format(payload.restored ?? 0)} rows.${safety}` });
       load();
     } catch (err) {
       setMessage({ tone: "error", text: err instanceof Error ? err.message : "Restore failed" });
@@ -101,6 +117,8 @@ export default function BackupsClient({ role }: { role: string }) {
   }
 
   async function remove(snapshot: Snapshot) {
+    if (!canDelete) return;
+    if (!window.confirm(`Delete the snapshot “${snapshot.label}”? This cannot be undone.`)) return;
     setBusy(true);
     try {
       const response = await fetch("/api/admin/backups", {
@@ -127,14 +145,19 @@ export default function BackupsClient({ role }: { role: string }) {
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600">Persistence</p>
-          <h2 className="mt-1 text-2xl font-black tracking-tight text-stone-900">Vault & backups</h2>
+          <h2 className="mt-1 text-2xl font-black tracking-tight text-stone-900">Vault &amp; backups</h2>
           <p className="mt-1 text-sm text-stone-500">Checksummed snapshots · portable CSV/JSON copies · restore in one click</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <a href="/api/admin/records/export" className="btn-secondary text-xs sm:text-sm">Download live register (CSV)</a>
-          <button type="button" className="btn-primary text-xs sm:text-sm" onClick={createSnapshot} disabled={busy}>
-            {busy ? "Working…" : "Create snapshot"}
-          </button>
+          {canExport ? (
+            // eslint-disable-next-line @next/next/no-html-link-for-pages
+            <a href="/api/admin/records/export" className="btn-secondary text-xs sm:text-sm">Download live register (CSV)</a>
+          ) : null}
+          {canCreate ? (
+            <button type="button" className="btn-primary text-xs sm:text-sm" onClick={createSnapshot} disabled={busy}>
+              {busy ? "Working…" : "Create snapshot"}
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -167,14 +190,22 @@ export default function BackupsClient({ role }: { role: string }) {
               <p className="text-xs text-stone-500">Captures every record plus the register settings with a SHA-256 checksum.</p>
             </div>
           </div>
-          <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-            <input className="input" value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Optional label — e.g. Before annual renewals" />
-            <button type="button" className="btn-primary sm:w-40" onClick={createSnapshot} disabled={busy}>Store snapshot</button>
-          </div>
-          <div className="mt-4 rounded-xl border border-dashed border-brand-200 bg-brand-50/50 p-3 text-[11px] leading-relaxed text-brand-900">
-            <strong className="font-semibold">SanDisk / external drive mirror:</strong> download the live register or any snapshot as CSV/JSON and copy it to your
-            external drive or NAS. Files are portable and reopen in Excel, Google Sheets or this registry. Snapshots can also be restored server-side in one click.
-          </div>
+          {canCreate ? (
+            <>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <input className="input" value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Optional label — e.g. Before annual renewals" />
+                <button type="button" className="btn-primary sm:w-40" onClick={createSnapshot} disabled={busy}>Store snapshot</button>
+              </div>
+              <div className="mt-4 rounded-xl border border-dashed border-brand-200 bg-brand-50/50 p-3 text-[11px] leading-relaxed text-brand-900">
+                <strong className="font-semibold">SanDisk / external drive mirror:</strong> download the live register or any snapshot as CSV/JSON and copy it to your
+                external drive or NAS. Files are portable and reopen in Excel, Google Sheets or this registry. Snapshots can also be restored server-side in one click.
+              </div>
+            </>
+          ) : (
+            <p className="mt-3 rounded-xl border border-dashed border-[#e6d9ce] bg-[#fffdfb] p-3 text-[11px] leading-relaxed text-stone-600">
+              Your role can view and download snapshots but cannot create new ones. Ask an administrator with backup permission to take a snapshot.
+            </p>
+          )}
         </div>
 
         <div className="rounded-2xl bg-stone-900 p-5 text-white">
@@ -189,7 +220,8 @@ export default function BackupsClient({ role }: { role: string }) {
           </div>
           <ul className="mt-4 space-y-2 text-[11px] text-stone-300">
             <li>• Snapshots persist independently of browser storage.</li>
-            <li>• Root can restore or delete; any admin can create.</li>
+            <li>• Restore and delete are restricted to roles with those permissions (root by default).</li>
+            <li>• Every change is recorded in the audit log.</li>
             <li>• Guest records stay read-only throughout.</li>
           </ul>
           <Link href="/admin/settings" className="mt-4 inline-flex w-full items-center justify-center rounded-xl bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/15">
@@ -244,13 +276,17 @@ export default function BackupsClient({ role }: { role: string }) {
                   </td>
                   <td className="td text-right">
                     <div className="inline-flex flex-wrap justify-end gap-1">
-                      <a href={`/api/admin/backups/${snapshot.id}/download?format=csv`} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">CSV</a>
-                      <a href={`/api/admin/backups/${snapshot.id}/download?format=json`} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">JSON</a>
-                      {role === "root" ? (
+                      {canDownload ? (
                         <>
-                          <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => setConfirmRestore(snapshot)}>Restore</button>
-                          <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50" onClick={() => remove(snapshot)}>Delete</button>
+                          <a href={`/api/admin/backups/${snapshot.id}/download?format=csv`} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">CSV</a>
+                          <a href={`/api/admin/backups/${snapshot.id}/download?format=json`} className="rounded-lg px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100">JSON</a>
                         </>
+                      ) : null}
+                      {canRestore ? (
+                        <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100" onClick={() => setConfirmRestore(snapshot)}>Restore</button>
+                      ) : null}
+                      {canDelete ? (
+                        <button type="button" className="rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50" onClick={() => remove(snapshot)}>Delete</button>
                       ) : null}
                     </div>
                   </td>
@@ -267,7 +303,8 @@ export default function BackupsClient({ role }: { role: string }) {
           <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
             <h3 className="text-lg font-bold text-stone-900">Restore this snapshot?</h3>
             <p className="mt-1 text-sm text-stone-600">
-              “{confirmRestore.label}” will replace all current member records with {nf.format(confirmRestore.rowCount)} snapshot rows. Create a fresh snapshot first if you are unsure.
+              “{confirmRestore.label}” will replace all current member records with {nf.format(confirmRestore.rowCount)} snapshot rows.
+              A pre-restore safety snapshot of the current register is created automatically first, so a mistaken restore can be undone.
             </p>
             <div className="mt-4 flex gap-2">
               <button type="button" className="btn-secondary flex-1" onClick={() => setConfirmRestore(null)}>Cancel</button>

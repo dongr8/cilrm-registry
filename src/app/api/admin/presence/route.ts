@@ -1,7 +1,8 @@
 import { and, eq, gt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { adminSessions, admins } from "@/db/schema";
-import { ONLINE_WINDOW_SECONDS, getSessionAdmin, touchPresence, unauthorized } from "@/lib/auth";
+import { ONLINE_WINDOW_SECONDS, touchPresence } from "@/lib/auth";
+import { authorize } from "@/lib/guard";
 
 export const dynamic = "force-dynamic";
 
@@ -26,8 +27,8 @@ async function onlineAdmins() {
 }
 
 export async function GET() {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("records.view", "View team presence");
+  if (!gate.ok) return gate.response;
   const online = await onlineAdmins();
   return Response.json({
     ok: true,
@@ -39,14 +40,14 @@ export async function GET() {
       email: row.email,
       role: row.role,
       lastSeenAt: row.lastSeenAt,
-      isSelf: row.id === admin.id,
+      isSelf: row.id === gate.admin.id,
     })),
   });
 }
 
 export async function POST() {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("records.view", "Update team presence");
+  if (!gate.ok) return gate.response;
   await touchPresence();
   const online = await onlineAdmins();
   return Response.json({ ok: true, count: online.length, online });

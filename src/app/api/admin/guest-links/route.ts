@@ -2,14 +2,15 @@ import { randomBytes } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { guestLinks, members } from "@/db/schema";
-import { getSessionAdmin, logAudit, unauthorized } from "@/lib/auth";
+import { logAudit } from "@/lib/auth";
+import { authorize } from "@/lib/guard";
 import { fullNameOf } from "@/lib/member-schema";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("guestLinks.view", "View guest links");
+  if (!gate.ok) return gate.response;
   const rows = await db.select().from(guestLinks).orderBy(desc(guestLinks.createdAt)).limit(100);
   return Response.json({
     ok: true,
@@ -34,8 +35,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("guestLinks.manage", "Create guest link");
+  if (!gate.ok) return gate.response;
+  const admin = gate.admin;
   const body = (await request.json().catch(() => ({}))) as {
     recordId?: number;
     memberId?: string;
@@ -75,7 +77,12 @@ export async function POST(request: Request) {
     .returning();
 
   const link = inserted[0];
-  await logAudit(admin, "Generated guest link", member ? `${name} · ${member.memberId}` : "General register access link");
+  await logAudit(admin, "Generated guest link", member ? `${name} · ${member.memberId}` : "General register access link", {
+    result: "success",
+    resourceType: "guest_link",
+    resourceId: link.id,
+    metadata: { memberId: link.memberId, memberName: link.memberName, general: link.memberRecordId === 0 },
+  });
 
   return Response.json({
     ok: true,

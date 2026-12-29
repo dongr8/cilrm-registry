@@ -4,6 +4,8 @@ import { db } from "@/db";
 import { auditLogs } from "@/db/schema";
 import SettingsClient from "./SettingsClient";
 import { getSessionAdmin, getSettings } from "@/lib/auth";
+import { normalizeRole, permissionsForRole, roleHasPermission } from "@/lib/permissions";
+import PermissionNotice from "../PermissionNotice";
 
 export const metadata: Metadata = { title: "Settings" };
 export const dynamic = "force-dynamic";
@@ -11,11 +13,19 @@ export const dynamic = "force-dynamic";
 export default async function SettingsPage() {
   const admin = await getSessionAdmin();
   const settings = await getSettings();
-  const audit = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(30);
+  const role = normalizeRole(admin?.role);
+  const permissions = permissionsForRole(role);
+  if (!roleHasPermission(role, "settings.view")) {
+    return <PermissionNotice title="Settings access required" detail="Your account cannot view registry settings." />;
+  }
+  const audit = roleHasPermission(role, "audit.view")
+    ? await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(30)
+    : [];
 
   return (
     <SettingsClient
-      role={admin?.role ?? "admin"}
+      role={role}
+      permissions={permissions}
       admin={{ name: admin?.name ?? "Administrator", email: admin?.email ?? "" }}
       initialSettings={{
         orgName: settings.orgName,

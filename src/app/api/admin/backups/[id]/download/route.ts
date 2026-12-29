@@ -1,7 +1,8 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { backups } from "@/db/schema";
-import { getSessionAdmin, unauthorized } from "@/lib/auth";
+import { logAudit } from "@/lib/auth";
+import { authorize } from "@/lib/guard";
 import { membersToCsv } from "@/lib/members";
 import type { MemberData } from "@/db/schema";
 
@@ -10,8 +11,9 @@ export const dynamic = "force-dynamic";
 type Params = { params: Promise<{ id: string }> };
 
 export async function GET(request: Request, { params }: Params) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("backups.download", "Download snapshot");
+  if (!gate.ok) return gate.response;
+  const admin = gate.admin;
   const { id } = await params;
   const rows = await db.select().from(backups).where(eq(backups.id, Number(id))).limit(1);
   const snapshot = rows[0];
@@ -19,6 +21,13 @@ export async function GET(request: Request, { params }: Params) {
 
   const format = new URL(request.url).searchParams.get("format") ?? "csv";
   const stamp = new Date(snapshot.createdAt).toISOString().slice(0, 10);
+  await logAudit(admin, "Downloaded vault snapshot", `#${snapshot.id} · ${snapshot.label} · ${format.toUpperCase()}`, {
+    result: "success",
+    resourceType: "backup",
+    resourceId: snapshot.id,
+    metadata: { format, checksum: snapshot.checksum },
+  });
+
   if (format === "json") {
     const payload = {
       meta: {

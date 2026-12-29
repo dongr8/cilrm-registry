@@ -68,11 +68,25 @@ export async function maybeAutoBackup() {
   return createBackup({ kind: "auto" });
 }
 
-export async function restoreBackup(id: number) {
+/**
+ * Restore the register from a vault snapshot. A pre-restore safety snapshot of
+ * the current register is always created first, so a mistaken restore can be
+ * undone from the vault.
+ */
+export async function restoreBackup(id: number, actor?: { adminId?: number | null; adminName?: string | null }) {
   const rows = await db.select().from(backups).where(eq(backups.id, id)).limit(1);
   const snapshot = rows[0];
   if (!snapshot?.payload?.members) throw new Error("Snapshot payload is missing");
   const payload = snapshot.payload.members;
+
+  const [{ count: previousCount }] = await db.select({ count: sql<number>`count(*)` }).from(members);
+  const preRestore = await createBackup({
+    kind: "manual",
+    label: `Pre-restore safety copy before restoring “${snapshot.label}”`,
+    adminId: actor?.adminId ?? null,
+    adminName: actor?.adminName ?? "system",
+  });
+
   await db.delete(members);
   const chunkSize = 500;
   let restored = 0;
@@ -97,10 +111,15 @@ export async function restoreBackup(id: number) {
       data: record,
     }));
     if (!values.length) continue;
-    await db.insert(members).values(values).onConflictDoNothing();
-    restored += values.length;
+    const inserted = await db.insert(members).values(values).onConflictDoNothing().returning({ id: members.id });
+    restored += inserted.length;
   }
-  return { restored, label: snapshot.label };
+  return {
+    restored,
+    label: snapshot.label,
+    previousCount: Number(previousCount ?? 0),
+    preRestoreBackupId: preRestore.id,
+  };
 }
 
 export async function backupStats() {

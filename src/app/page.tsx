@@ -57,7 +57,7 @@ const features = [
   },
   {
     title: "A4 output with crest watermark",
-    body: "Guest and admin printouts are true A4 documents carrying the institute crest as a watermark. Blank fields are always marked “Nil”.",
+    body: "Guest and admin printouts are true A4 documents carrying the institute crest as a watermark. Blank fields are always marked “NIL”.",
     icon: "M5 5h14v14H5zM9 9h6v6H9z",
   },
 ];
@@ -151,7 +151,7 @@ export default async function HomePage() {
                   </div>
                   <div className="rounded-xl bg-stone-50 px-3 py-2">
                     <p className="text-[10px] uppercase tracking-wide text-stone-400">Certificate</p>
-                    <p className="font-semibold text-stone-800">Nil</p>
+                    <p className="font-semibold text-stone-800">NIL</p>
                   </div>
                 </div>
                 <div className="mt-4 rounded-xl border border-dashed border-brand-200 bg-brand-50/40 p-3">
@@ -177,7 +177,7 @@ export default async function HomePage() {
       <section className="mx-auto max-w-6xl px-4 py-12 sm:px-6">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           {[
-            { role: "For members", title: "View your own record", body: "Search by registration number or any of your three names, then view, print an A4 copy or download it. Missing fields read Nil.", href: "/guest", cta: "Open guest portal" },
+            { role: "For members", title: "View your own record", body: "Search by registration number or any of your three names, then view, print an A4 copy or download it. Missing fields read NIL.", href: "/guest", cta: "Open guest portal" },
             { role: "For administrators", title: "Run the register", body: "Sign in to upload Excel/CSV files, edit records, send guests their record links and work offline when needed.", href: hasRoot ? "/login" : "/setup", cta: hasRoot ? "Sign in to dashboard" : "Start sign-up" },
             { role: "For root admin", title: "Sign in first", body: "Root signs up once, then signs in to register the team. Root is permanent — it can never be removed, suspended or demoted.", href: hasRoot ? "/login" : "/setup", cta: hasRoot ? "Root admin sign in" : "Root admin sign up" },
           ].map((card, index) => (

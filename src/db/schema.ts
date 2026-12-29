@@ -12,6 +12,14 @@ import {
 
 export type MemberData = Record<string, string>;
 
+export type ImportErrorDetail = {
+  row?: number;
+  memberId?: string;
+  name?: string;
+  reason: string;
+  kind?: "invalid" | "duplicate" | "failed";
+};
+
 export const settings = pgTable("settings", {
   id: integer("id").primaryKey(),
   orgName: text("org_name").notNull().default("Chartered Institute of Loan & Risk Management of Nigeria"),
@@ -73,22 +81,60 @@ export const adminSessions = pgTable(
   (table) => [index("admin_sessions_admin_idx").on(table.adminId)],
 );
 
-export const imports = pgTable("imports", {
-  id: serial("id").primaryKey(),
-  fileName: text("file_name").notNull(),
-  fileType: text("file_type").notNull().default("csv"),
-  source: text("source").notNull().default("upload"),
-  status: text("status").notNull().default("completed"),
-  rowsTotal: integer("rows_total").notNull().default(0),
-  rowsImported: integer("rows_imported").notNull().default(0),
-  rowsUpdated: integer("rows_updated").notNull().default(0),
-  rowsSkipped: integer("rows_skipped").notNull().default(0),
-  rowsFailed: integer("rows_failed").notNull().default(0),
-  columnCount: integer("column_count").notNull().default(0),
-  createdBy: integer("created_by"),
-  createdByName: text("created_by_name"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const imports = pgTable(
+  "imports",
+  {
+    id: serial("id").primaryKey(),
+    /** Stable client batch key used to make the first batch idempotent on replay. */
+    batchKey: text("batch_key"),
+    fileName: text("file_name").notNull(),
+    fileType: text("file_type").notNull().default("csv"),
+    source: text("source").notNull().default("upload"),
+    status: text("status").notNull().default("completed"),
+    rowsTotal: integer("rows_total").notNull().default(0),
+    rowsImported: integer("rows_imported").notNull().default(0),
+    rowsUpdated: integer("rows_updated").notNull().default(0),
+    rowsSkipped: integer("rows_skipped").notNull().default(0),
+    rowsFailed: integer("rows_failed").notNull().default(0),
+    columnCount: integer("column_count").notNull().default(0),
+    /** SHA-256 of the original uploaded bytes (immutable provenance). */
+    fileHash: text("file_hash").notNull().default(""),
+    fileSize: integer("file_size").notNull().default(0),
+    mimeType: text("mime_type").notNull().default(""),
+    /** Per-row rejection samples captured for the import report. */
+    errorDetails: jsonb("error_details").$type<ImportErrorDetail[]>(),
+    createdBy: integer("created_by"),
+    createdByName: text("created_by_name"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("imports_batch_key_unique").on(table.batchKey),
+    index("imports_created_idx").on(table.createdAt),
+  ],
+);
+
+/**
+ * Immutable original workbook/paste bytes kept alongside the import row.
+ * The bytes are never modified after upload; the SHA-256 proves integrity.
+ */
+export const importSources = pgTable(
+  "import_sources",
+  {
+    id: serial("id").primaryKey(),
+    importId: integer("import_id").notNull(),
+    fileName: text("file_name").notNull(),
+    mimeType: text("mime_type").notNull().default("application/octet-stream"),
+    sizeBytes: integer("size_bytes").notNull().default(0),
+    sha256: text("sha256").notNull(),
+    contentBase64: text("content_base64").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("import_sources_import_unique").on(table.importId),
+    index("import_sources_sha_idx").on(table.sha256),
+  ],
+);
 
 export const members = pgTable(
   "members",
@@ -114,6 +160,8 @@ export const members = pgTable(
     /** Original uploaded row, preserved exactly as received. */
     data: jsonb("data").$type<MemberData>().notNull().default({}),
     importId: integer("import_id"),
+    /** Optimistic-concurrency version, incremented on every update. */
+    version: integer("version").notNull().default(1),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -177,19 +225,62 @@ export const backups = pgTable("backups", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const auditLogs = pgTable("audit_logs", {
-  id: serial("id").primaryKey(),
-  actorId: integer("actor_id"),
-  actorName: text("actor_name").notNull().default("system"),
-  action: text("action").notNull(),
-  detail: text("detail").notNull().default(""),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const auditLogs = pgTable(
+  "audit_logs",
+  {
+    id: serial("id").primaryKey(),
+    actorId: integer("actor_id"),
+    actorName: text("actor_name").notNull().default("system"),
+    actorEmail: text("actor_email").notNull().default(""),
+    actorRole: text("actor_role").notNull().default(""),
+    action: text("action").notNull(),
+    detail: text("detail").notNull().default(""),
+    /** success | denied | failed */
+    result: text("result").notNull().default("success"),
+    resourceType: text("resource_type").notNull().default(""),
+    resourceId: text("resource_id").notNull().default(""),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("audit_logs_created_idx").on(table.createdAt),
+    index("audit_logs_actor_idx").on(table.actorId),
+    index("audit_logs_resource_idx").on(table.resourceType, table.resourceId),
+    index("audit_logs_result_idx").on(table.result),
+  ],
+);
+
+/**
+ * Idempotency ledger for offline/retried mutations. A client generates one
+ * stable opId per change; retries return the stored result instead of applying
+ * the same change twice.
+ */
+export const syncOperations = pgTable(
+  "sync_operations",
+  {
+    id: serial("id").primaryKey(),
+    opId: text("op_id").notNull(),
+    adminId: integer("admin_id"),
+    kind: text("kind").notNull(),
+    /** processing | applied */
+    status: text("status").notNull().default("processing"),
+    result: jsonb("result").$type<Record<string, unknown>>(),
+    resourceId: integer("resource_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("sync_operations_op_id_unique").on(table.opId),
+    index("sync_operations_created_idx").on(table.createdAt),
+  ],
+);
 
 export type Admin = typeof admins.$inferSelect;
 export type Member = typeof members.$inferSelect;
 export type ImportRow = typeof imports.$inferSelect;
+export type ImportSourceRow = typeof importSources.$inferSelect;
 export type BackupRow = typeof backups.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;
 export type AuditLogRow = typeof auditLogs.$inferSelect;
 export type GuestLinkRow = typeof guestLinks.$inferSelect;
+export type SyncOperationRow = typeof syncOperations.$inferSelect;

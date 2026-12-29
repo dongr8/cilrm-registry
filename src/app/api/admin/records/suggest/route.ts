@@ -2,14 +2,14 @@ import { asc, ilike, or, sql, type SQL } from "drizzle-orm";
 import { db } from "@/db";
 import { members } from "@/db/schema";
 import { fullNameOf } from "@/lib/member-schema";
-import { getSessionAdmin, unauthorized } from "@/lib/auth";
+import { authorize } from "@/lib/guard";
 
 export const dynamic = "force-dynamic";
 
 /** Admin type-ahead — unmasked, matches partial names, reg numbers and phone digits. */
 export async function GET(request: Request) {
-  const admin = await getSessionAdmin();
-  if (!admin) return unauthorized();
+  const gate = await authorize("records.view", "Search member records");
+  if (!gate.ok) return gate.response;
 
   const url = new URL(request.url);
   const raw = (url.searchParams.get("q") ?? "").trim();
